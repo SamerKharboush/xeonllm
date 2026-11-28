@@ -1,0 +1,43 @@
+# 0116: per-card layer and expert-slot counts in the two-card Dynamic MoE log line
+#
+# What. The multi-device branch of the Dynamic MoE set-up log printed made.size() (every MoE
+# layer, 40 on the 35B) for each card, so each card claimed all 40. It now counts the layers
+# whose experts are assigned to that card (g_layer_dev[il] == g_moe_devices[di], bounds-checked
+# like line ~911) and sums that card's expert slots (dl.n_slots, the arena's slot count). The
+# single-device line is unchanged.
+#
+# Why. Ticket .scratch/firellama-maxperf/issues/71-dynamic-moe-across-both-cards.md, triage
+# 2026-11-28: "Cosmetic: the `mixed expert execution on device N` line prints all 40 MoE layers
+# per card." The mapping already exists (g_layer_dev, set in dmoe_init from the layer_dev
+# argument); no new mapping is added.
+#
+# Measured by: orchestrator, pending.
+#
+# Log-only: no behaviour, placement or timing change. The new code only reads g_layer_dev and
+# dl.n_slots, both already computed above the log, and the log runs once at set-up after
+# ex->start(); nothing in the file is written and no branch condition changes.
+#
+# Reuses. g_layer_dev (this file, set at dmoe_init), g_moe_devices, made and dl.n_slots.
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+index f8b7f32..676141e 100644
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -2470,8 +2470,16 @@ static void dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & h
+     if (multi_device) {
+         for (size_t di = 0; di < g_moe_devices.size(); ++di) {
+             size_t buf_size = g_arena_bufs[di] ? ggml_backend_buffer_get_size(g_arena_bufs[di]) : 0;
+-            LLAMA_LOG_INFO("%s: mixed expert execution on device %d: %zu layers, VRAM arena %.2f MiB\n",
+-                    __func__, g_moe_devices[di], made.size(), buf_size/1048576.0);
++            // g_layer_dev[il] is the device index the layer's experts are assigned to
++            size_t n_layers = 0, n_slots = 0;
++            for (auto & [il, dl] : made) {
++                if (il < 0 || il >= (int) g_layer_dev.size()) continue;
++                if (g_layer_dev[il] != g_moe_devices[di]) continue;
++                n_layers++;
++                n_slots += (size_t) dl.n_slots;
++            }
++            LLAMA_LOG_INFO("%s: mixed expert execution on device %d: %zu layers, %zu expert slots, VRAM arena %.2f MiB\n",
++                    __func__, g_moe_devices[di], n_layers, n_slots, buf_size/1048576.0);
+         }
+     } else {
+         LLAMA_LOG_INFO("%s: mixed expert execution on %zu layers, %zu resident experts, VRAM arena %.2f MiB, %d host threads\n",
