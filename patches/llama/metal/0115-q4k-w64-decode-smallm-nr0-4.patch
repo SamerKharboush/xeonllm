@@ -1,0 +1,197 @@
+# 0115: small-m Q4_K wave64 decode mat-vec with four rows (XEON_MV_Q4K_V3_SMALLM=1), plus the explicit four-row value 5
+#
+# What. Two switches, both off by default, on the 0110/0113 Q4_K V3 decode path:
+#   a. XEON_MV_Q4K_V3_SMALLM=1 opens the small-m shapes (ne01 <= 2048, e.g. the K projection
+#      4096x1024) and ALWAYS dispatches kernel_mul_mv_q4_K_f32_L8r4_v3ns_w64 (nr0=4) there,
+#      whatever XEON_MV_Q4K_V3 resolves to. It only acts when V3 is enabled at all (value != 0).
+#      Large shapes keep the XEON_MV_Q4K_V3 resolution. ne00 <= 2048 and XEON_MV_Q4K_R4 stay
+#      excluded. Unset or "0" is today's behaviour.
+#   b. XEON_MV_Q4K_V3=5 is the same four-row kernel for every shape, kept as the explicit
+#      experiment. Same 8 lanes per block, same 16 B quant loads, same per-lane header load.
+#
+# Why. Ticket 07 step 1 (metal/0114, XEON_MTL_OP_PROFILE=1) on Qwen3-8B Q4_K_M, card 1:
+#   q4_K 4096x12288 (gate/up, v3 value 2)  506.4 us x72  28.3 MB
+#   q4_K 12288x4096 (down)                 477.9 us x18  28.3 MB
+#   q6_K 12288x4096 (down, repacked)       502.7 us x18  41.3 MB
+#   q4_K 4096x4096  (Q, O, v3)             300.5 us x72   9.4 MB
+#   q4_K 4096x1024  (K, old _r4 kernel)    243.9 us x54   2.4 MB
+# The K projection still ran the pre-0.2.2 _r4 kernel because 0110 gates V3 on q4k_small; that
+# is switch (a). The 4096x4096 shape has the fewest threadgroups of the V3 shapes (256 against
+# 768 at ne01=12288); that motivated the four-row variant.
+#
+# Hypothesis. Memory traffic per 256-weight block, per 64-lane wave, per row. V3 value 2 is
+# kernel_mul_mv_q4_K_f32_v3ns_w64_impl<16> (mul_mv_w64.metal), the 0111 Q6_K repack decode
+# kernel is kernel_mul_mv_q6_K_f32_rb_w64_impl<4> with dequantize_q6_K_rb.
+#   quantity                          V3 value 2 (nr0=16)      Q6_K repack v2 (nr0=4)
+#   quants, unique bytes              128  (8 lanes x 16 B)    192  (ql 128 + qh 64)
+#   scales/mins header, unique bytes   16  (d, dmin, 12 B)      18  (16 B scales + 2 B d)
+#   header requests, per row          8 x 16 B, one sector     16 x 2 B + 16 x 2 B
+#   src1 load, per lane per block     128 B (yl 64 + yh 64)    64 B (4 x float4)
+#   src1 reuse across rows            16 rows                  4 rows
+#   src1 bytes per row                64                       256
+#   rows per threadgroup              16                       4
+#   simd_sum per row                  1                        1
+#   weight bytes per row              144                      210
+#   requested/unique weight bytes     256/144 = 1.78x          576/210 = 2.74x
+# Read: V3 value 2 is already lower on quants, header, src1 bytes per row and request
+# amplification, and equal on reductions. The one axis where the Q6_K kernel wins is rows per
+# threadgroup (4 against 16), and with it the threadgroup count: 4x more threadgroups at the
+# same weight bytes. The four-row variant removes exactly that difference and nothing else.
+# Note on the profile's per-byte gap: 506.4 us for 28.3 MB against 502.7 us for 41.3 MB is the
+# same time for the same 50.3M weights (4096x12288 and 12288x4096); the Q6_K row only looks
+# faster per byte because a Q6_K block is 210 B against Q4_K's 144 B. No V3 variant can change
+# bytes per weight, so the four-row variant aims at the threadgroup count.
+#
+# Summation order. The four-row kernel keeps value 2's order exactly: the per-row accumulation,
+# the dl/dh folds and the final simd_sum are untouched, only the number of rows per threadgroup
+# changes. (a) moves the small-m shapes from the old _r4 kernel to V3, which sums in a
+# different order, so text can flip on near-ties (measured: 8B identical, 4B differs, below).
+#
+# Measured by: orchestrator, card 1, engine v0.2.2-0115-avx1, GGML_METAL_DEVICE_INDEX=1.
+# test-backend-ops -o MUL_MAT 1863/1863 in all four arms.
+# llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1, 3 alternating rounds, warmup discarded by
+# llama-bench; per-op table from XEON_MTL_OP_PROFILE=1, serialised, CPU-timed.
+#   tg128 t/s (3 rounds): 8B  D 14.740-14.745  S 14.436-14.444  N 13.730-13.732  SN 13.953-13.954
+#                         4B  D 17.552-17.560  S 16.686-16.701  N 17.472-17.487  SN 17.695-17.701
+#   8B per call (us): K 4096x1024: D (_r4) 242.2, S (L8r16) 280.5, SN (L8r4) 222.8.
+#   Large shapes: L8r16 ~503 (4096x12288) / 297 (4096x4096); L8r4 564 / 322.
+# Reading: four rows per simdgroup wins on small-m shapes and loses on large ones. Value 5 for
+# every shape is a measured loss. SMALLM with 16 rows (S, the first cut of this patch) is a
+# measured loss on both models.
+# Final SMALLM (four rows on small-m only, large shapes keep value 2), same engine and method,
+# arms D/S, 3 alternating rounds (evidence t07/smallm-ab):
+#   tg128 t/s: 8B D 14.738-14.740  S 15.023-15.033;  4B D 17.540-17.562  S 17.756-17.764.
+#   8B K 4096x1024 per call: D (_r4) 242.4 us, S (L8r4) 226.0 us.
+#   test-backend-ops -o MUL_MAT 1863/1863 D and S. 256-token greedy chat text (server, -c 8192
+#   -ub 128 -fa on): 8B byte-identical D/S (5f866d60); 4B differs from char 375 (D c6266c1b,
+#   equal to shipped 0.2.2; S 3e7fbc6f), both coherent: a near-tie flip from the changed K
+#   summation order. Off by default: turning it on changes 4B text against 0.2.2.
+#
+# Opt-in. (a) XEON_MV_Q4K_V3_SMALLM=1. (b) XEON_MV_Q4K_V3=5. Both off: unset, "0", or any
+# other value leaves today's path unchanged (0113: unset -> 2, "0" -> off, 1..4 kept, else 2).
+#
+# Limits. Four rows quadruple src1 bytes per row (64 -> 256 B) and the threadgroup count; src1
+# for decode is the same 16 KB vector for every call, so it is expected to stay in cache, but
+# that is not measured. nr0=4 at ne01=1024 gives 256 threadgroups, at ne01=12288 gives 3072.
+# (a) keeps the ne00 <= 2048 and q4k_r4_wide exclusions; dropping either is not shown safe.
+# Both pay one cached bool check per shape on the off path (XEON_ENV, as in 0110) and nothing
+# else. No new subsystem, no threadgroup memory, threads stay 64.
+#
+# Reuses. The 0110 V3 picker and the v3ns kernel body; the XEON_ENV cached-bool pattern from
+# 0110/0113. test-backend-ops gains six n=1 Q4_K shapes that reach the picker (every existing
+# n=1 Q4_K case is excluded by ne00 or ne01); use_weight_context() reads only XEON_Q6K_REPACK
+# and XEON_Q4K_REPACK, so it needs no change.
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 2ca75aa..f13461e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1938,9 +1938,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                                          XEON_ENV("XEON_MV_Q4K_R4_DISABLE") == nullptr;
+                 const bool q4k_small = ne00 <= 2048 || ne01 <= 2048 || q4k_r4_wide;
+ 
+-                // XEON_MV_Q4K_V3 selects one of four kernels. Default (unset) is 2. Value 1 is
++                // XEON_MV_Q4K_V3_SMALLM=1: open the small-m shapes (ne01 <= 2048, e.g. the K
++                // projection at ne01=1024) and always run them with the four-row kernel.
++                // ne00 <= 2048 and XEON_MV_Q4K_R4 stay excluded. Unset or "0" is today's
++                // behaviour.
++                static const bool q4k_smallm = []() -> bool {
++                    const char * v = XEON_ENV("XEON_MV_Q4K_V3_SMALLM");
++                    return v != nullptr && v[0] == '1' && v[1] == '\0';
++                }();
++                const bool q4k_small_ok = !q4k_small ||
++                        (q4k_smallm && ne01 <= 2048 && ne00 > 2048 && !q4k_r4_wide);
++
++                // XEON_MV_Q4K_V3 selects one of five kernels. Default (unset) is 2. Value 1 is
+                 // the original broadcast-header kernel; 2/3 drop the shuffle; 4 uses 16 lanes per
+-                // block and 8-byte quant loads to shorten the tail pass at k=2560. "0" is the
++                // block and 8-byte quant loads to shorten the tail pass at k=2560; 5 is value 2
++                // with four rows per simdgroup, for shapes with few threadgroups. "0" is the
+                 // pre-0.2.2 off path; any other value falls back to 2. This hook runs before V2,
+                 // so every V3 value wins when both switches are set. nr0 is returned here and
+                 // carried by the kernel name, never overridden afterwards.
+@@ -1948,12 +1960,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                     const char * v = XEON_ENV("XEON_MV_Q4K_V3");
+                     if (v == nullptr) return 2;
+                     if (v[0] == '0' && v[1] == '\0') return 0;
+-                    return v[0] >= '1' && v[0] <= '4' && v[1] == '\0' ? v[0] - '0' : 2;
++                    return v[0] >= '1' && v[0] <= '5' && v[1] == '\0' ? v[0] - '0' : 2;
+                 }();
+                 if (q4k_v3 && simd_width == 64 &&
+                     ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->wave64_decode &&
+                     ne11 == 1 && ne12 == 1 && ne13 == 1 &&
+-                    !q4k_small && ne01 >= 16 && ne01 % 16 == 0 &&
++                    q4k_small_ok && ne01 >= 16 && ne01 % 16 == 0 &&
+                     ne00 % 256 == 0 && op->src[0]->nb[1] % 16 == 0 &&
+                     ((uintptr_t) op->src[0]->data % 16) == 0 &&
+                     op->src[1]->nb[1] % 16 == 0 && op->src[1]->nb[2] % 16 == 0 &&
+@@ -1961,11 +1973,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                     ((uintptr_t) op->src[1]->data % 16) == 0 &&
+                     XEON_ENV("XEON_MV_Q4K_W64_DISABLE") == nullptr) {
+                     nsg = 1;
+-                    switch (q4k_v3) {
+-                        case 1: nr0 = 16; suffix = "_L8r16_v3";     break;
+-                        case 2: nr0 = 16; suffix = "_L8r16_v3ns";   break;
+-                        case 3: nr0 =  8; suffix = "_L8r8_v3ns";    break;
+-                        case 4: nr0 = 16; suffix = "_L16r16_v3u2";  break;
++                    // inside this gate q4k_small means the SMALLM case: four rows, whatever
++                    // XEON_MV_Q4K_V3 resolves to (value 5 is the same kernel everywhere)
++                    if (q4k_small) {
++                        nr0 = 4; suffix = "_L8r4_v3ns";
++                    } else {
++                        switch (q4k_v3) {
++                            case 1: nr0 = 16; suffix = "_L8r16_v3";     break;
++                            case 2: nr0 = 16; suffix = "_L8r16_v3ns";   break;
++                            case 3: nr0 =  8; suffix = "_L8r8_v3ns";    break;
++                            case 4: nr0 = 16; suffix = "_L16r16_v3u2";  break;
++                            case 5: nr0 =  4; suffix = "_L8r4_v3ns";   break;
++                        }
+                     }
+                     w64 = true;
+                     break;
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_w64.metal b/ggml/src/ggml-metal/kernels/mul_mv_w64.metal
+index a73bce8..479ad88 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_w64.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_w64.metal
+@@ -8502,6 +8502,18 @@ kernel void kernel_mul_mv_q4_K_f32_L8r8_v3ns_w64(
+     kernel_mul_mv_q4_K_f32_v3ns_w64_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+ }
+ 
++// XEON_MV_Q4K_V3=5: value 2 with four rows per simdgroup, four times the threadgroups.
++[[host_name("kernel_mul_mv_q4_K_f32_L8r4_v3ns_w64")]]
++kernel void kernel_mul_mv_q4_K_f32_L8r4_v3ns_w64(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0, device const char * src1, device char * dst,
++        threadgroup char * shmem [[threadgroup(0)]],
++        uint3 tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_q4_K_f32_v3ns_w64_impl<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++
+ [[host_name("kernel_mul_mv_q4_K_f32_L16r16_v3u2_w64")]]
+ kernel void kernel_mul_mv_q4_K_f32_L16r16_v3u2_w64(
+         constant ggml_metal_kargs_mul_mv & args,
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 2531b37..0bdfb94 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11258,6 +11258,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     // V3 tail iteration: nb=9 blocks, so only lane group ix=0 takes the second outer pass
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2560, 1, 2304, {1, 1}, {1, 1}));
++    // 0115: n=1 Q4_K shapes that reach the wave64 V3 picker. The V3 gate needs ne11==1,
++    // ne01%16==0, ne00%256==0 and ne00>2048; XEON_MV_Q4K_V3_SMALLM=1 opens the ne01<=2048
++    // ones and always runs them with four rows, XEON_MV_Q4K_V3=5 selects four rows everywhere.
++    // Without SMALLM the large shapes already run V3 value 2 by default, so the control for
++    // those is XEON_MV_Q4K_V3=0; the small shapes run the pre-0.2.2 path without SMALLM.
++    // K projection 8B (SMALLM), 4B k=2560 tail pass (SMALLM), few threadgroups (SMALLM)
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1024, 1, 4096, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2048, 1, 2560, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512,  1, 4096, {1, 1}, {1, 1}));
++    // Q/O 8B, gate/up 8B, down 8B (V3 value 2 and value 5)
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096,  1, 4096,  {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 12288, 1, 4096,  {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096,  1, 12288, {1, 1}, {1, 1}));
+     // as is a view whose experts are strided by more rows than it uses
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 8,  1, 64, 1.0f, 64));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 2, false, 8, 16, 64, 1.0f, 64));
