@@ -1,0 +1,124 @@
+# 0120: the 0119 small-op decode fusions ON by default on wave64 (owner decision 2026-11-28)
+#
+# What. Three parse changes in ggml-metal-ops.cpp, nothing else. Each 0119 switch goes from
+# "set -> on" to the 0113 rule, and the default is decided per device (wave64 = simd width 64):
+#   XEON_MTL_FUSE_ROPE_SETROWS  unset -> ON, "0" -> OFF, "1" -> ON, anything else -> ON
+#   XEON_MTL_FUSE_NORM_ROPE     unset -> ON, "0" -> OFF, "1" -> ON, anything else -> ON
+#   XEON_MTL_FUSE_ADD_NORM      unset -> ON, "0" -> OFF, "1" -> ON, anything else -> ON
+# Only the env parse is cached (a static tri-state int: -1 unset/other -> default, 0 -> off,
+# 1 -> on), so the default is re-decided per call against the device that owns the graph: a
+# wave64 card and a wave32 GPU in one process each get their own answer.
+#
+# Wave64 restriction (checked, then added). 0119 had no device check at all: the three
+# fusions could be reached on a wave32 Apple GPU, and kernel_rms_norm_mul_rope_f32 reduces
+# with shmem_f32[tiisg] / shmem[sg] + simd_sum, which is correct only when the host
+# threadgroup is a whole number of 32-wide simdgroups (the host sizes it
+# simd_width*sizeof(float) and dispatches nth as a multiple of 32: ggml-metal-ops.cpp
+# ggml_metal_op_norm's F2 block). So default ON is restricted to simd_width == 64, the
+# same test the wave64 paths use (ggml-metal-device.m ggml_metal_device_init,
+# g_xq6k_repack; ggml-metal-device.cpp ggml_metal_library_get_pipeline_mul_mv). The
+# explicit "1" keeps 0119's semantics exactly: it enables the fusion on any device,
+# because 0119 allowed that. F1 and F3 carry the restriction too, for one rule across the
+# three switches; neither needs it for correctness.
+#
+# Why. Owner decision 2026-11-28: ship the three fusions on. 0119's measurements (card 1,
+# engine v0.2.2-0119-avx1, test-backend-ops -b MTL0 arms D/F1/F2/F3/ALL, llama-bench
+# -ngl 99 -p 0 -n 128 -r 3 -fa 1, 2 rounds, warmup discarded by llama-bench):
+#   Qwen3-8B Q4_K_M tg128 t/s  D 15.007/15.013  F1 15.113/15.121  F2 15.224/15.221
+#                              F3 15.169/15.178  ALL 15.376/15.394
+#   Qwen3-4B Q4_K_M tg128 t/s  D 17.762/17.748  F1 17.881/17.881  F2 18.047/18.045
+#                              F3 18.003/18.017  ALL 18.313/18.319
+#   0119's method line: "The CPU-timed profile (0114, XEON_MTL_OP_PROFILE=1, llama-bench
+#   -ngl 99 -p 0 -n 128 -r 3 -fa 1, card 1, engine v0.2.2-0117-avx1,
+#   evidence/t07/profile/prof-Qwen3-8B-on.log)".
+#
+# Text. Qwen3-4B 256-token greedy text flips against the 0.2.2-era default (F2 near-tie;
+# 0118 also flips it: 3e7fbc6f); Qwen3-8B identical (5f866d60). The release re-baselines
+# the texts.
+#
+# Opt-outs. XEON_MTL_FUSE_ROPE_SETROWS=0, XEON_MTL_FUSE_NORM_ROPE=0,
+# XEON_MTL_FUSE_ADD_NORM=0 each restore the 0119 unfused path (byte-identical output).
+#
+# Measured by: orchestrator 2026-11-29 (R0g of 0.2.3), engine v0.2.2-0120-avx1 (pin d81235049 + series through
+# 0120, 132 patches, AVX1). Arms: D = no env; OFF = all three XEON_MTL_FUSE_*=0; OLD = OFF + XEON_MV_Q4K_V3_SMALLM=0
+# (the 0.2.2 path). test-backend-ops -b MTL0, card 1 AND card 0, D and OFF: MUL_MAT 1863/1863, GET_ROWS 232/232, ROPE
+# 470/470, SET_ROWS 171/171, RMS_NORM 51/51, ADD 82/82, MUL 73/73, ROPE_SET_ROWS 63/63, RMS_NORM_MUL_ROPE 226/226,
+# RMS_NORM_MUL_ADD 38/38, FLASH_ATTN_EXT 1993/1993. Card 1, llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1, default
+# context, 2 rounds (order reversed), warmup discarded; tg128 t/s round 1 / 2:
+#   Qwen3-8B Q4_K_M  D 15.382/15.383  OFF 15.021/15.013  OLD 14.735/14.736
+#   Qwen3-4B Q4_K_M  D 18.340/18.330  OFF 17.761/17.764  OLD 17.537/17.537
+# Controls take effect (XEON_MTL_OP_PROFILE=1, 8B): fused pipeline rows D 6, OFF 0, OLD 0; K projection kernel
+# L8r4_v3ns in D and OFF, _r4 in OLD. 256-token greedy text, both cards: 8B 5f866d60 in D and OFF; 4B D 22ceab11,
+# OFF 3e7fbc6f. Evidence .scratch/xeonllm-0-2/evidence/r0g-023/c1, c0.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -6542,11 +6542,20 @@
+ // F3 (XEON_MTL_FUSE_ADD_NORM): add(a, b) -> rms_norm -> mul by the norm weight, fused into
+ // one kernel. The non-fb-residual graph shape: the add is a plain residual add whose sum is
+ // read only by the norm (the norm+mul tail is the existing add3_rms_mul kernel minus the
+-// third addend). Off by default; off = byte-identical, zero extra work.
++// third addend). On by default on a wave64 (simd width 64) device; XEON_MTL_FUSE_ADD_NORM=0
++// restores the unfused path, byte-identical, zero extra work.
+ // Returns true when the group at idx is the F3 pattern (pure check, no encoding).
+ static bool ggml_metal_op_bin_fuse_add_norm(ggml_metal_op_t ctx, int idx) {
+-    static const bool fuse_add_norm = XEON_ENV("XEON_MTL_FUSE_ADD_NORM") != nullptr;
+-    if (!fuse_add_norm || ctx->node(idx)->op != GGML_OP_ADD ||
++    // only the env parse is cached; the wave64 default is per device
++    static const int fuse_add_norm = []() -> int {
++        const char * v = XEON_ENV("XEON_MTL_FUSE_ADD_NORM");
++        if (v == nullptr) return -1;
++        if (v[0] == '0' && v[1] == '\0') return 0;
++        if (v[0] == '1' && v[1] == '\0') return 1;
++        return -1;
++    }();
++    if (fuse_add_norm == 0 || (fuse_add_norm < 0 && ggml_metal_device_get_props(ctx->dev)->simd_width != 64) ||
++        ctx->node(idx)->op != GGML_OP_ADD ||
+         ggml_metal_fb_residual_take(ctx->dev, ctx->node(idx)->src[0], nullptr)) {
+         return false;
+     }
+@@ -6999,8 +7006,18 @@
+ 
+     // F2 (XEON_MTL_FUSE_NORM_ROPE): RMS_NORM + MUL + ROPE [+ VIEW + SET_ROWS] in one kernel,
+-    // one threadgroup per row. Off by default; off = byte-identical.
++    // one threadgroup per row. On by default on a wave64 device; XEON_MTL_FUSE_NORM_ROPE=0
++    // restores the unfused path, byte-identical.
+     {
+-        static const bool fuse_norm_rope = XEON_ENV("XEON_MTL_FUSE_NORM_ROPE") != nullptr;
+-        if (fuse_norm_rope && ctx->use_fusion() && op->op == GGML_OP_RMS_NORM && !ggml_metal_fb_residual_armed(ctx->dev, op)) {
++        // only the env parse is cached; the wave64 default is per device
++        static const int fuse_norm_rope = []() -> int {
++            const char * v = XEON_ENV("XEON_MTL_FUSE_NORM_ROPE");
++            if (v == nullptr) return -1;
++            if (v[0] == '0' && v[1] == '\0') return 0;
++            if (v[0] == '1' && v[1] == '\0') return 1;
++            return -1;
++        }();
++        const bool fuse_norm_rope_on = fuse_norm_rope == 1 ||
++            (fuse_norm_rope < 0 && ggml_metal_device_get_props(ctx->dev)->simd_width == 64);
++        if (fuse_norm_rope_on && ctx->use_fusion() && op->op == GGML_OP_RMS_NORM && !ggml_metal_fb_residual_armed(ctx->dev, op)) {
+             int n = 1;
+             const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+@@ -7248,9 +7256,19 @@
+     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+     // F1 (XEON_MTL_FUSE_ROPE_SETROWS): ROPE + VIEW + SET_ROWS, the rope rows are scattered
+-    // straight into the set_rows dst (the KV cache). Off by default; off = byte-identical.
++    // straight into the set_rows dst (the KV cache). On by default on a wave64 device;
++    // XEON_MTL_FUSE_ROPE_SETROWS=0 restores the unfused path, byte-identical.
+     {
+-        static const bool fuse_rope_setrows = XEON_ENV("XEON_MTL_FUSE_ROPE_SETROWS") != nullptr;
+-        if (fuse_rope_setrows && ctx->use_fusion() && idx + 2 < ctx->n_nodes() &&
++        // only the env parse is cached; the wave64 default is per device
++        static const int fuse_rope_setrows = []() -> int {
++            const char * v = XEON_ENV("XEON_MTL_FUSE_ROPE_SETROWS");
++            if (v == nullptr) return -1;
++            if (v[0] == '0' && v[1] == '\0') return 0;
++            if (v[0] == '1' && v[1] == '\0') return 1;
++            return -1;
++        }();
++        const bool fuse_rope_setrows_on = fuse_rope_setrows == 1 ||
++            (fuse_rope_setrows < 0 && ggml_metal_device_get_props(ctx->dev)->simd_width == 64);
++        if (fuse_rope_setrows_on && ctx->use_fusion() && idx + 2 < ctx->n_nodes() &&
+             op->op == GGML_OP_ROPE && !ggml_metal_fb_residual_armed(ctx->dev, op)) {
+             int n = 1;
+             const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
