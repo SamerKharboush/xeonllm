@@ -1,0 +1,370 @@
+# 0114: CPU-timed per-op decode profile for the Metal backend (XEON_MTL_OP_PROFILE=1)
+#
+# What. A switch, off by default, that for a decode graph encodes each op (or fused group) in
+# its own command buffer, commits it, waits for completion, and times the round on the CPU with
+# clock_gettime_nsec_np(CLOCK_MONOTONIC). It aggregates by op class and, for MUL_MAT/MUL_MAT_ID,
+# by (src0 type, ne00, ne01, n=src1->ne[1]) shape and the pipeline name actually dispatched, and
+# prints a table to stderr every 32 decode graphs and at exit. It also times an empty command
+# buffer K times so the per-dispatch overhead floor is known and can be subtracted honestly.
+#
+# Why. Ticket 07 step 1: GPU timestamps on this card are unreliable, so the share of one decode
+# token each op class takes is unknown. 0.2.2 made three mat-vec changes the default and decode
+# on Qwen3-8B Q4_K_M went 10.22 -> 14.74 t/s; before more kernel work we need to know what the
+# mat-vec share is now. This is the CPU-timed profile that names it.
+#
+# How to read the output. Every line starts with "xeon-op-profile:". The table has one row per
+# (op class, shape, pipeline) with: count, total us, mean us, src0 bytes read per call, and
+# effective GB/s (src0 bytes / mean us). The TOTAL row is the sum of every op's mean us; it is
+# the serialised time, not the real token time, because each op runs in its own command buffer
+# with a wait between. The empty-buffer baseline row gives the per-dispatch floor to subtract.
+# The real token time with the switch off is the orchestrator's job (they run both).
+#
+# Limits. Serialised (one op per command buffer + wait), CPU-timed (no GPU timestamps), and
+# includes per-dispatch overhead (commit + wait + completion handler). The switch only changes
+# scheduling, never results: with it on, text is byte-identical. With it off, the hot path pays
+# one cached bool check per graph and nothing else.
+#
+# Reuses. The op-per-command-buffer loop structure from XEON_OPGPU (ggml-metal-context.m), the
+# op encoder (ggml_metal_op_*), and the pipeline-name plumbing added here. No new subsystem; the
+# off path is a single branch.
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index c2c734c..ba1af8f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -4391,6 +4391,189 @@ static bool ggml_metal_merge_graph(void) {
+     return v == 1;
+ }
+ 
++// XEON_MTL_OP_PROFILE=1: CPU-timed per-op decode profile. Each op (or fused group) is encoded
++// in its own command buffer, committed and waited on, and the round is timed on the CPU. The
++// table is printed every 32 decode graphs and at exit. Off by default; the hot path pays one
++// cached bool check per graph.
++#define XEON_OPP_MAX_OPS     128
++#define XEON_OPP_NAME_LEN    96
++#define XEON_OPP_BASELINE_K  16
++
++static bool xeon_opp_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char * v = XEON_ENV("XEON_MTL_OP_PROFILE");
++        on = (v && v[0] == '1') ? 1 : 0;
++    }
++    return on == 1;
++}
++
++struct xeon_opp_row {
++    char     key[XEON_OPP_NAME_LEN]; // op class + shape + pipeline
++    uint64_t ns;                     // total CPU time summed over every call
++    uint64_t n;                      // how many times this row ran
++    uint64_t src0_bytes;             // src0 bytes read per call (0 if not a matmul)
++};
++
++static struct xeon_opp_row g_opp[XEON_OPP_MAX_OPS];
++static _Atomic int         g_opp_n;
++static _Atomic uint64_t    g_opp_graphs;       // decode graphs seen
++static _Atomic uint64_t    g_opp_base_ns;      // empty command buffer round, summed
++static _Atomic uint64_t    g_opp_base_n;
++static _Atomic int         g_opp_reg;
++static os_unfair_lock      g_opp_lock = OS_UNFAIR_LOCK_INIT;
++
++static void xeon_opp_report(void);
++
++static void xeon_opp_reg(void) {
++    int expected = 0;
++    if (atomic_compare_exchange_strong(&g_opp_reg, &expected, 1)) {
++        atexit(xeon_opp_report);
++    }
++}
++
++// the key for a node: op class, and for the matmul pair the (src0 type, ne00, ne01, n) shape
++// and the pipeline actually dispatched; fused groups report under their first node with "+fused"
++static void xeon_opp_key(char * out, size_t cap, const struct ggml_tensor * node, int res,
++                         const char * ppl) {
++    const char * desc = ggml_op_desc(node);
++    if (res > 1) {
++        snprintf(out, cap, "%s+fused/%s", desc, ppl);
++    } else if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
++               node->src[0] && node->src[1]) {
++        snprintf(out, cap, "%s/%s[%lld,%lld,%lld]/%s", desc, ggml_type_name(node->src[0]->type),
++                 (long long) node->src[0]->ne[0], (long long) node->src[0]->ne[1],
++                 (long long) node->src[1]->ne[1], ppl);
++    } else {
++        snprintf(out, cap, "%s/%s", desc, ppl);
++    }
++}
++
++static void xeon_opp_record(const char * key, uint64_t ns, uint64_t src0_bytes) {
++    os_unfair_lock_lock(&g_opp_lock);
++    const int n = atomic_load(&g_opp_n);
++    int i = 0;
++    for (; i < n; ++i) {
++        if (strcmp(g_opp[i].key, key) == 0) break;
++    }
++    if (i == n && n < XEON_OPP_MAX_OPS) {
++        snprintf(g_opp[i].key, sizeof(g_opp[i].key), "%s", key);
++        atomic_store(&g_opp_n, n + 1);
++    }
++    if (i < XEON_OPP_MAX_OPS) {
++        g_opp[i].ns         += ns;
++        g_opp[i].n          += 1;
++        g_opp[i].src0_bytes  = src0_bytes;
++    }
++    os_unfair_lock_unlock(&g_opp_lock);
++}
++
++static void xeon_opp_report(void) {
++    const uint64_t base_n  = atomic_load(&g_opp_base_n);
++    const uint64_t base_ns = atomic_load(&g_opp_base_ns);
++    const double   base_us = base_n > 0 ? (double) base_ns/base_n/1e3 : 0.0;
++
++    fprintf(stderr, "xeon-op-profile: serialised CPU-timed, one op per command buffer + wait; "
++            "TOTAL is not real token time\n");
++    fprintf(stderr, "xeon-op-profile: empty-buffer baseline %llu rounds, mean %.2f us/round "
++            "(per-dispatch floor)\n", (unsigned long long) base_n, base_us);
++
++    os_unfair_lock_lock(&g_opp_lock);
++    const int n = atomic_load(&g_opp_n);
++    // insertion sort by total time, longest first
++    int order[XEON_OPP_MAX_OPS];
++    for (int i = 0; i < n; ++i) order[i] = i;
++    for (int i = 1; i < n; ++i) {
++        const int k = order[i];
++        int p = i - 1;
++        while (p >= 0 && g_opp[order[p]].ns < g_opp[k].ns) {
++            order[p + 1] = order[p];
++            p--;
++        }
++        order[p + 1] = k;
++    }
++    double total_us = 0.0;
++    fprintf(stderr, "xeon-op-profile: %10s %12s %10s %12s %10s\n",
++            "count", "total_us", "mean_us", "src0_bytes", "GB/s");
++    for (int j = 0; j < n; ++j) {
++        const struct xeon_opp_row * r = &g_opp[order[j]];
++        if (r->n == 0) continue;
++        const double mean_us = (double) r->ns/r->n/1e3;
++        total_us += mean_us;
++        const double gbs = mean_us > 0.0 ? (double) r->src0_bytes/mean_us/1e3 : 0.0;
++        fprintf(stderr, "xeon-op-profile: %10llu %12.1f %10.2f %12llu %10.2f  %s\n",
++                (unsigned long long) r->n, (double) r->ns/1e3, mean_us,
++                (unsigned long long) r->src0_bytes, gbs, r->key);
++    }
++    fprintf(stderr, "xeon-op-profile: %10s %12.1f %10s %12s %10s  TOTAL (serialised)\n",
++            "", total_us, "", "", "");
++    os_unfair_lock_unlock(&g_opp_lock);
++    fflush(stderr);
++}
++
++// time K empty command buffers so the per-dispatch overhead floor is known
++static void xeon_opp_baseline(ggml_metal_t ctx) {
++    for (int k = 0; k < XEON_OPP_BASELINE_K; ++k) {
++        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
++        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        [cb commit];
++        [cb waitUntilCompleted];
++        const uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        atomic_fetch_add(&g_opp_base_ns, t1 - t0);
++        atomic_fetch_add(&g_opp_base_n, 1);
++    }
++}
++
++// one decode graph, one command buffer per op, CPU-timed. Returns the number of ops encoded.
++static int xeon_opp_graph(ggml_metal_t ctx, struct ggml_cgraph * gf) {
++    id<MTLCommandQueue> queue = ctx->queue;
++    id<MTLCommandBuffer> last = nil;
++    int n_ops = -1;
++    int j = 0;
++    for (; n_ops < 0 || j < n_ops;) {
++        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++        if (last == nil) {
++            ggml_metal_encode_pending_waits(ctx, cmd_buf);
++            ggml_metal_fb_residual_before(ctx, cmd_buf, ctx->gf, 0);
++        }
++
++        ggml_metal_op_t ctx_op = ggml_metal_op_init(
++            ctx->dev, cmd_buf, ctx->gf, ctx->finfo, 0, gf->n_nodes, false,
++            ctx->capture_compute == 0, ctx->debug_graph);
++        if (n_ops < 0) {
++            n_ops = ggml_metal_op_n_nodes(ctx_op);
++            if (n_ops == 0) {
++                ggml_metal_op_free(ctx_op);
++                break;
++            }
++        }
++
++        struct ggml_tensor * node = ggml_metal_op_node(ctx_op, j);
++        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        const int res = ggml_metal_op_encode(ctx_op, j);
++        const struct ggml_metal_pipeline_with_params ppl = ggml_metal_op_pipeline(ctx_op);
++        ggml_metal_op_free(ctx_op);
++
++        last = cmd_buf;
++        [cmd_buf commit];
++        [cmd_buf waitUntilCompleted];
++        const uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++
++        char key[XEON_OPP_NAME_LEN];
++        xeon_opp_key(key, sizeof(key), node, res, ggml_metal_pipeline_name(ppl));
++        const uint64_t src0_bytes = (node->src[0] != NULL && res > 0) ? ggml_nbytes(node->src[0]) : 0;
++        xeon_opp_record(key, t1 - t0, src0_bytes);
++
++        if (res == 0) {
++            GGML_LOG_ERROR("%s: opprof: op %d failed to encode, stopping the graph\n", __func__, j);
++            break;
++        }
++        j += res;
++    }
++    if (last) ggml_metal_fb_residual_after(ctx, last);
++    return j;
++}
++
+ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+     // timeline: host span of this call is kind 22, taken at every return; GPU spans of the
+     // command buffers committed here and in the encode_async block are kind 21
+@@ -4695,6 +4878,34 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+             return GGML_STATUS_SUCCESS;
+         }
+ 
++        // XEON_MTL_OP_PROFILE=1: CPU-timed per-op profile. Serialised on purpose; the TOTAL is
++        // not the real token time. Off by default; one cached bool check here.
++        if (xeon_opp_on() && !use_capture) {
++            xeon_opp_reg();
++            const bool is_decode = ggml_metal_graph_n_tokens(gf) == 1;
++            if (is_decode && atomic_fetch_add(&g_opp_graphs, 1) == 0) {
++                xeon_opp_baseline(ctx);   // once, before the first decode graph
++            }
++            xeon_opp_graph(ctx, gf);
++            if (is_decode && atomic_load(&g_opp_graphs) % 32 == 0) {
++                xeon_opp_report();
++            }
++
++            // keep the same accounting as the normal path
++            if (cbp != NULL) {
++                atomic_fetch_add_explicit(&cbp->bucket->enc_ns,
++                        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - cbp_tc, memory_order_relaxed);
++                if (atomic_fetch_sub_explicit(&cbp->n_left, 1, memory_order_acq_rel) == 1) {
++                    free(cbp);
++                }
++            }
++            xeon_cb_release(cbg);
++
++            // timeline: host span of this call (kind 22)
++            if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++            return GGML_STATUS_SUCCESS;
++        }
++
+         // the main thread commits the first few commands immediately
+         // cmd_buf[n_cb]
+         bool am_measure = ctx->adapt_n_main;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 5343dbf..2d1a4ff 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -64,6 +64,9 @@ struct ggml_metal_pipeline_with_params {
+     int ntg;
+ };
+ 
++// the name this pipeline was compiled/looked up under ("" for the add3 specials)
++const char * ggml_metal_pipeline_name(struct ggml_metal_pipeline_with_params pipeline);
++
+ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_with_params pipeline);
+ 
+ //
+@@ -102,6 +105,9 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
+ 
+ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2);
+ 
++// the pipeline last set on this encoder (pipeline.pipeline == NULL if none)
++struct ggml_metal_pipeline_with_params ggml_metal_encoder_pipeline(ggml_metal_encoder_t encoder);
++
+ // ends the encoder, signals or waits on `ev` at `value` in the command buffer, and reopens it
+ void ggml_metal_encoder_event(ggml_metal_encoder_t encoder, ggml_metal_cmd_buf_t cmd_buf, void * ev, uint64_t value, bool signal);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 2d536ad..3b40c09 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -125,6 +125,7 @@ void ggml_metal_cv_set_bool(ggml_metal_cv_t cv, bool value, int32_t idx) {
+ 
+ struct ggml_metal_pipeline {
+     id<MTLComputePipelineState> obj;
++    char name[64];
+ };
+ 
+ ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
+@@ -132,6 +133,7 @@ ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
+ 
+     *res = (struct ggml_metal_pipeline) {
+         /*.obj  =*/ nil,
++        /*.name =*/ "",
+     };
+ 
+     return res;
+@@ -143,6 +145,10 @@ void ggml_metal_pipeline_free(ggml_metal_pipeline_t pipeline) {
+     free(pipeline);
+ }
+ 
++const char * ggml_metal_pipeline_name(struct ggml_metal_pipeline_with_params pipeline) {
++    return pipeline.pipeline ? pipeline.pipeline->name : "";
++}
++
+ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_with_params pipeline) {
+     return pipeline.pipeline->obj.maxTotalThreadsPerThreadgroup;
+ }
+@@ -1002,6 +1008,7 @@ static struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipelin
+ 
+         res.pipeline = ggml_metal_pipeline_init();
+         res.pipeline->obj = obj;
++        snprintf(res.pipeline->name, sizeof(res.pipeline->name), "%s", name);
+ 
+         ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
+     }
+@@ -1026,6 +1033,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline_quiet
+ struct ggml_metal_encoder {
+     id<MTLComputeCommandEncoder> obj;
+     bool concurrent;
++    struct ggml_metal_pipeline_with_params pipeline;
+ };
+ 
+ struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3(ggml_metal_device_t dev) {
+@@ -1167,6 +1175,11 @@ void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder) {
+ 
+ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline) {
+     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
++    encoder->pipeline = pipeline;
++}
++
++struct ggml_metal_pipeline_with_params ggml_metal_encoder_pipeline(ggml_metal_encoder_t encoder) {
++    return encoder->pipeline;
+ }
+ 
+ void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 0d2e310..623f939 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -227,6 +227,10 @@ ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int i) {
+     return ctx->node(i);
+ }
+ 
++struct ggml_metal_pipeline_with_params ggml_metal_op_pipeline(ggml_metal_op_t ctx) {
++    return ggml_metal_encoder_pipeline(ctx->enc);
++}
++
+ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
+     if (!ctx->mem_ranges) {
+         return true;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 401a518..6f75bcb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -27,6 +27,9 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
+ // the i-th node this encoder encodes (its filtered list), as ggml_metal_op_encode counts them
+ struct ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int i);
+ 
++// the pipeline last set on this op's encoder (for the per-op profile)
++struct ggml_metal_pipeline_with_params ggml_metal_op_pipeline(ggml_metal_op_t ctx);
++
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
+ 
+ //
