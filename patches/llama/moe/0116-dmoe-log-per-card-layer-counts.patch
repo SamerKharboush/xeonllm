@@ -11,7 +11,11 @@
 # per card." The mapping already exists (g_layer_dev, set in dmoe_init from the layer_dev
 # argument); no new mapping is added.
 #
-# Measured by: orchestrator, pending.
+# Measured by: orchestrator, 2026-11-28, user-approved card-0 run: ornith-1.0-35b Q6_K, both cards
+# (GGML_METAL_DEVICE_LIST=0,1), engine v0.2.2-0116-avx1, -c 16384 --dynamic-moe on -v. Log:
+#   mixed expert execution on device 0: 21 layers, 609 expert slots, VRAM arena 1498.73 MiB
+#   mixed expert execution on device 1: 19 layers, 551 expert slots, VRAM arena 1356.00 MiB
+# 21 + 19 = 40 MoE layers; 29 slots per layer (global quota) x layers = the slot counts.
 #
 # Log-only: no behaviour, placement or timing change. The new code only reads g_layer_dev and
 # dl.n_slots, both already computed above the log, and the log runs once at set-up after
