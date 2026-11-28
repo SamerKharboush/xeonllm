@@ -1,0 +1,210 @@
+# 0117: XEON_MTL_SKIP_OPS, an ablation switch that drops one op class from the batched Metal graph
+#
+# What. XEON_MTL_SKIP_OPS=<comma separated ggml op names> (ggml_op_name() strings, e.g.
+# RMS_NORM,ROPE,SET_ROWS,ADD,GLU,GET_ROWS,DUP,FLASH_ATTN_EXT; SwiGLU is op GLU). In the normal encode path a
+# node whose op is in the set is not encoded, so the command buffers get shorter. MUL_MAT and
+# MUL_MAT_ID are refused (their cost is already known). Off by default.
+#
+# Why. Ticket 07 step (c). The serialised profile (metal/0114) has a ~170 us per-op floor and
+# cannot resolve RMS_NORM, ROPE, ADD, SET_ROWS, GLU, GET_ROWS, DUP or FLASH_ATTN_EXT. This
+# measures them in situ: the real decode rate with one class not encoded, against the same run
+# with nothing skipped.
+#
+# How to read. The measured quantity is "decode t/s with class X not encoded" against the
+# normal run; nothing is modelled. Text is garbage while ablating (a skipped op leaves its
+# output uninitialised), so only timing is read. The switch prints, once, after the first graph
+# with a skip (or after a graph that passed with zero skips), one line per name in the set:
+#   xeon-skip-ops: skipped <OP> x<count> per graph
+#   xeon-skip-ops: <OP> not skipped (fused into another op, or not in the graph)
+# and, once, for a member of a fused group whose head is not in the set:
+#   xeon-skip-ops: <op> fused into <head>, not skipped
+# A name with count 0 is the signal that the control did not take effect.
+#
+# Limits. Text is garbage while ablating. A member of a fused group cannot be skipped (only the
+# head reaches the encoder); the RMS_NORM/ADD Hadamard fusion is the one that matters here and
+# skipping its head skips the whole group. Skipping only ever shortens command buffers: no
+# allocation, synchronisation or host transfer is skipped. No data-dependent loop bound was
+# found in the FA vec kernel (its KV loop breaks on the cache length) or in softmax/argmax;
+# argsort.metal has a data-dependent quicksort while (low < high) and common.h a converging
+# while (mu-ml > 1), neither reachable from the profiled decode set.
+#
+# Measured by: orchestrator, 2026-11-28, card 1, engine v0.2.2-0117-avx1 (pin d81235049 + series
+# through 0117), llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1, default context, 2 rounds, NONE arm after
+# every 3 arms, warmup discarded by llama-bench. tg128 t/s (round 1, round 2), skips per graph from stderr:
+#   Qwen3-8B Q4_K_M  NONE 14.735-14.744 (6 runs)
+#     FLASH_ATTN_EXT x36 15.384 15.387   RMS_NORM x145 15.050 15.055   SET_ROWS x73 14.924 14.929
+#     ROPE x72 14.901 14.897   ADD x72 14.798 14.802   GET_ROWS x2 14.743 14.744   DUP x1 14.741 14.737
+#   Qwen3-4B Q4_K_M  NONE 17.543-17.582 (6 runs)
+#     FLASH_ATTN_EXT x36 18.456 18.470   RMS_NORM x145 18.063 18.067   SET_ROWS x73 17.832 17.838
+#     ROPE x72 17.819 17.800   ADD x72 17.677 17.698   GET_ROWS x2 17.546 17.561   DUP x1 17.536 17.579
+#   SWIGLU was passed by name and refused ("unknown op name"): that arm is a null control, not a result.
+# Off: 4B 256-token greedy server text byte-identical to shipped 0.2.2.
+#
+# Reuses. The XEON_ENV cached-bool pattern (xeon_opprof_on) and the fusion dry-run
+# (ggml_metal_op_rms_norm_fwht) already in this file.
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index c2c734c..e8516e6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -4697,6 +4697,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+ 
+         // the main thread commits the first few commands immediately
+         // cmd_buf[n_cb]
++        // XEON_MTL_SKIP_OPS: zero the per-graph counters before any node of this graph is encoded
++        ggml_metal_skip_ops_reset();
+         bool am_measure = ctx->adapt_n_main;
+         {
+             // continue the collective's buffer when it left one open, otherwise start a new one
+@@ -4783,6 +4785,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+         }
+ 
++        // XEON_MTL_SKIP_OPS: all encoding of this graph is done (main thread + dispatch_apply);
++        // report the per-op counts of this one graph once
++        ggml_metal_skip_ops_report();
++
+         // for debugging: block until graph is computed
+         //[ctx->cmd_buf_last waitUntilCompleted];
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 0d2e310..89a7c4d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -24,6 +24,8 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <string>
++#include <array>
++#include <atomic>
+ 
+ // threadgroups needed to fill the GPU
+ // TODO: dedup
+@@ -262,9 +264,104 @@ static bool ggml_metal_ranges_overlap(const ggml_tensor * a, const ggml_tensor *
+ static bool ggml_metal_gdn_state_fusion_on(ggml_metal_op_t ctx);
+ static bool ggml_metal_gdn_state_skip(ggml_metal_op_t ctx, int idx);
+ 
++// XEON_MTL_SKIP_OPS=<comma separated ggml op names>: ablation switch. A node whose op is in the
++// set is not encoded, so the command buffers get shorter and the decode rate is the control.
++// MUL_MAT and MUL_MAT_ID are refused. Off by default; the hot path pays one cached bool.
++static bool xeon_skip_ops_on(void) {
++    static int v = -1;
++    if (v < 0) { const char * s = XEON_ENV("XEON_MTL_SKIP_OPS"); v = (s && s[0]) ? 1 : 0; }
++    return v == 1;
++}
++// op -> skip table, built once from the env; unknown names are reported once at parse time
++static const bool * xeon_skip_ops_table(void) {
++    static const std::array<bool, GGML_OP_COUNT> t = [] {
++        std::array<bool, GGML_OP_COUNT> r;
++        r.fill(false);
++        const char * p = XEON_ENV("XEON_MTL_SKIP_OPS");
++        if (p == nullptr) return r;
++        const std::string all(p);
++        size_t i = 0;
++        for (;;) {
++            const size_t j = all.find(',', i);
++            const std::string one = all.substr(i, j == std::string::npos ? std::string::npos : j - i);
++            if (!one.empty()) {
++                if (one == "MUL_MAT" || one == "MUL_MAT_ID") {
++                    fprintf(stderr, "xeon-skip-ops: %s refused (its cost is already known)\n", one.c_str());
++                } else {
++                    bool hit = false;
++                    for (int k = 0; k < GGML_OP_COUNT; ++k) {
++                        if (one == ggml_op_name((enum ggml_op) k)) { r[k] = true; hit = true; }
++                    }
++                    if (!hit) fprintf(stderr, "xeon-skip-ops: %s unknown op name\n", one.c_str());
++                }
++            }
++            if (j == std::string::npos) break;
++            i = j + 1;
++        }
++        return r;
++    }();
++    return t.data();
++}
++static bool xeon_skip_ops_match(enum ggml_op op) {
++    return xeon_skip_ops_on() && xeon_skip_ops_table()[(int) op];
++}
++// per-op counters, lock-free: encode_async runs on several threads
++static std::atomic<int> g_skip_n[GGML_OP_COUNT];
++static std::atomic<bool> g_skip_warned[GGML_OP_COUNT];
++void ggml_metal_skip_ops_reset(void) {
++    if (!xeon_skip_ops_on()) return;
++    for (int i = 0; i < GGML_OP_COUNT; i++) g_skip_n[i].store(0, std::memory_order_relaxed);
++}
++void ggml_metal_skip_ops_report(void) {
++    static bool done = false;
++    static int graphs = 0;
++    if (done || !xeon_skip_ops_on()) return;
++    int total = 0;
++    for (int i = 0; i < GGML_OP_COUNT; i++) total += g_skip_n[i].load(std::memory_order_relaxed);
++    // first graph with a skip, or the graph after one that passed with zero skips
++    if (total > 0 || graphs >= 1) {
++        done = true;
++        for (int i = 0; i < GGML_OP_COUNT; i++) {
++            if (!xeon_skip_ops_table()[i]) continue;
++            const int n = g_skip_n[i].load(std::memory_order_relaxed);
++            if (n > 0) {
++                fprintf(stderr, "xeon-skip-ops: skipped %s x%d per graph\n", ggml_op_name((enum ggml_op) i), n);
++            } else {
++                fprintf(stderr, "xeon-skip-ops: %s not skipped (fused into another op, or not in the graph)\n", ggml_op_name((enum ggml_op) i));
++            }
++        }
++    }
++    graphs++;
++}
++
+ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+     struct ggml_tensor * node = ctx->node(idx);
+ 
++    // XEON_MTL_SKIP_OPS: do not encode this op. Only a head reaches the encoder, so a fused
++    // group is skipped whole (the span comes from the same dry-run the fusion uses); a member
++    // of a group whose head is not in the set is never seen and is reported as not skipped.
++    if (xeon_skip_ops_match(node->op)) {
++        int span = 1;
++        if ((node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_ADD) && ctx->use_fusion() && !ctx->use_concurrency) {
++            const int n = ggml_metal_op_rms_norm_fwht(ctx, idx);
++            if (n > 0) {
++                span = n;
++            }
++        }
++        g_skip_n[(int) node->op].fetch_add(1, std::memory_order_relaxed);
++        return span;
++    }
++    if (xeon_skip_ops_on() && (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_ADD) &&
++        ctx->use_fusion() && !ctx->use_concurrency) {
++        const int n = ggml_metal_op_rms_norm_fwht(ctx, idx);
++        for (int k = 1; n > 0 && k < n; ++k) {
++            const enum ggml_op m = ctx->node(idx + k)->op;
++            if (xeon_skip_ops_table()[(int) m] && !g_skip_warned[(int) m].exchange(true)) {
++                fprintf(stderr, "xeon-skip-ops: %s fused into %s, not skipped\n", ggml_op_name(m), ggml_op_name(node->op));
++            }
++        }
++    }
++
+     //GGML_LOG_INFO("%s: encoding node %3d, op = %8s\n", __func__, idx, ggml_op_name(node->op));
+ 
+     if (ggml_is_empty(node)) {
+@@ -716,6 +813,7 @@ static void xeon_opprof_dump(void) {
+     }
+ }
+ 
++
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     if (ctx->use_capture) {
+         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 401a518..dbe99f8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -29,6 +29,11 @@ struct ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int i);
+ 
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
+ 
++// XEON_MTL_SKIP_OPS: zero the per-graph counters before a graph is encoded, and print the
++// per-op skip counts once (after the first graph with a skip, or after a zero-skip graph)
++void ggml_metal_skip_ops_reset(void);
++void ggml_metal_skip_ops_report(void);
++
+ //
+ // available ops:
+ //
