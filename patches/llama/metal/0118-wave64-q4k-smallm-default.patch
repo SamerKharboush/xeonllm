@@ -1,0 +1,58 @@
+# 0118: XEON_MV_Q4K_V3_SMALLM default ON on wave64 (owner decision 2026-11-28)
+#
+# What. One parse change in ggml-metal-device.cpp: XEON_MV_Q4K_V3_SMALLM unset -> ON,
+# "0" -> OFF (the pre-0.2.2 small-m path, the old _r4 kernel), "1" -> ON, anything else ->
+# ON. Nothing else changes. SMALLM still only matters when V3 is enabled at all
+# (XEON_MV_Q4K_V3 != 0), as in 0115.
+#
+# Why. Owner decision 2026-11-28, on the 0115 measurements (card 1, engine
+# v0.2.2-0115-avx1, GGML_METAL_DEVICE_INDEX=1; test-backend-ops -o MUL_MAT 1863/1863 in all
+# four arms; llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1, 3 alternating rounds, warmup
+# discarded by llama-bench; per-op table from XEON_MTL_OP_PROFILE=1, serialised, CPU-timed):
+#   tg128 t/s: 8B D 14.738-14.740  S 15.023-15.033;  4B D 17.540-17.562  S 17.756-17.764.
+#   8B K 4096x1024 per call: D (_r4) 242.4 us, S (L8r4) 226.0 us.
+#   test-backend-ops -o MUL_MAT 1863/1863 D and S.
+# The four-row kernel wins on the small-m shapes (ne01 <= 2048, e.g. the K projection
+# 4096x1024) and loses on large ones, so only the small-m shapes flip; large shapes keep the
+# XEON_MV_Q4K_V3 resolution (default 2). 0113 is the precedent for the flip and the
+# opt-out wording.
+#
+# Text. The 4B's greedy text changes against 0.2.2 (256-token greedy chat, server -c 8192
+# -ub 128 -fa on: 4B D c6266c1b, equal to shipped 0.2.2; S 3e7fbc6f, differs from char 375,
+# both coherent; 8B byte-identical 5f866d60). Cause: the K summation order, a near-tie flip.
+# The next release's text baselines must be re-recorded for the affected models.
+#
+# Opt-out. XEON_MV_Q4K_V3_SMALLM=0 restores the 0.2.2 small-m path. XEON_MV_Q4K_V3=0 keeps
+# the whole V3 path off, as before.
+#
+# Measured by (own build): orchestrator 2026-11-28, card 1, engine v0.2.2-0119-avx1 (series
+# through 0119; 0119's fusions all off in this arm), no env: test-backend-ops -b MTL0 -o MUL_MAT
+# 1863/1863; llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1, 2 rounds, warmup discarded: 8B
+# 15.007/15.013, 4B 17.762/17.748 t/s (0115's S arm: 15.023-15.033 / 17.756-17.764); 256-token
+# greedy text 8B 5f866d60, 4B 3e7fbc6f, both equal to 0115's S arm, so the default now takes
+# the four-row small-m path.
+#
+# Reuses. The 0115 picker and the XEON_ENV cached-bool pattern (0110/0113/0115). No new
+# subsystem, no threadgroup memory, threads stay 64. use_weight_context() reads only
+# XEON_Q6K_REPACK and XEON_Q4K_REPACK, so it needs no change.
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-11-28 19:51:00
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-11-28 19:51:10
+@@ -1938,13 +1938,13 @@
+                                          XEON_ENV("XEON_MV_Q4K_R4_DISABLE") == nullptr;
+                 const bool q4k_small = ne00 <= 2048 || ne01 <= 2048 || q4k_r4_wide;
+ 
+-                // XEON_MV_Q4K_V3_SMALLM=1: open the small-m shapes (ne01 <= 2048, e.g. the K
++                // XEON_MV_Q4K_V3_SMALLM: open the small-m shapes (ne01 <= 2048, e.g. the K
+                 // projection at ne01=1024) and always run them with the four-row kernel.
+-                // ne00 <= 2048 and XEON_MV_Q4K_R4 stay excluded. Unset or "0" is today's
+-                // behaviour.
++                // ne00 <= 2048 and XEON_MV_Q4K_R4 stay excluded. ON by default (owner
++                // decision 2026-11-28); XEON_MV_Q4K_V3_SMALLM=0 restores the old _r4 path.
+                 static const bool q4k_smallm = []() -> bool {
+                     const char * v = XEON_ENV("XEON_MV_Q4K_V3_SMALLM");
+-                    return v != nullptr && v[0] == '1' && v[1] == '\0';
++                    return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+                 }();
+                 const bool q4k_small_ok = !q4k_small ||
+                         (q4k_smallm && ne01 <= 2048 && ne00 > 2048 && !q4k_r4_wide);
