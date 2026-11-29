@@ -1,0 +1,39 @@
+# 0121: F3 (XEON_MTL_FUSE_ADD_NORM) pattern check must not consume the tensor-split residual
+#
+# What. One call in ggml_metal_op_bin_fuse_add_norm (0119): the "is the add's src0 the armed
+# fb-residual tensor?" test called ggml_metal_fb_residual_take(dev, t, nullptr). take() is not a
+# query: it writes the partner's buffer through `peer` and marks the slot folded. With a
+# nullptr peer it dereferences null, so the first armed residual add on a tensor split crashed
+# (SIGSEGV, KERN_INVALID_ADDRESS at 0x0, in ggml_metal_fb_residual_take <- fuse_add_norm <-
+# ggml_metal_op_bin). The check now uses ggml_metal_fb_residual_armed(), the read-only test
+# the other fusion checks (F2, F1, the sigmoid-gate fusion) already use. When the add is armed
+# F3 declines and the normal ADD path takes the residual with its real peer, as before 0119.
+#
+# Why. Found by the 0.2.3 release gate 3.3 (prefill bands) on the shipped binaries:
+# llama-bench -ngl 99 -sm tensor -fa 1 on Qwen3-14B-Q4_K_M over cards 0,1 exited 139 (0.2.2:
+# rc=0, 7 rows). 0120 turned F3 on by default on wave64, which exposed it; with
+# XEON_MTL_FUSE_ADD_NORM=1 it was already reachable under 0119. Single-card paths never arm the
+# fb residual (it is a tensor-split boundary feature), so single-card behaviour is unchanged.
+#
+# Measured by: orchestrator 2026-11-29, engine v0.2.2-0121-avx1 (pin d81235049 + 133 patches),
+# Qwen3-14B-Q4_K_M (9001753376 bytes) over cards 0,1, -ngl 99 -sm tensor -fa 1:
+#   cause check: shipped 0.2.3 with XEON_MTL_FUSE_ADD_NORM=0, prefill bands
+#   16..2048 -> rc=0, 7 rows (with defaults: rc=139). 0121 with defaults -> rc=0, 7 rows.
+#   llama-bench -p 0 -n 128 -r 3, XEON_MGPU_TRACE=1, 2 alternating rounds, warmup discarded:
+#   default 10.951/10.950 t/s, F3=0 10.966/10.972 t/s; residual folds 60830 in every run, so the
+#   armed adds still fold. F3 brings no decode gain on a tensor split (the armed adds are
+#   exactly the ones it now declines); state it, do not claim one.
+#   256-token greedy chat (server -c 8192 -ub 128 -fa on): default and F3=0 byte-identical.
+#   card 1 test-backend-ops -o ADD 82/82, -o RMS_NORM_MUL_ADD 38/38.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-11-29 03:57:22
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-11-29 03:57:22
+@@ -6556,7 +6556,7 @@
+     }();
+     if (fuse_add_norm == 0 || (fuse_add_norm < 0 && ggml_metal_device_get_props(ctx->dev)->simd_width != 64) ||
+         ctx->node(idx)->op != GGML_OP_ADD ||
+-        ggml_metal_fb_residual_take(ctx->dev, ctx->node(idx)->src[0], nullptr)) {
++        ggml_metal_fb_residual_armed(ctx->dev, ctx->node(idx)->src[0])) {
+         return false;
+     }
+     const ggml_tensor * add = ctx->node(idx);
