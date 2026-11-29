@@ -1,0 +1,273 @@
+# 0123: XEON_FA_VEC_ABLATE, a timing-only ablation switch inside the flash-attention vec_amd decode kernel
+#
+# What. XEON_FA_VEC_ABLATE=N (unset/0 = exact current behaviour, byte-identical kernel choice and
+# output). N selects a separate pipeline variant whose host_name is the plain one with a _ablN
+# suffix, so value 0 never touches the default pipeline. Each value removes ONE piece of the
+# per-row loop on the vec_amd kernel family only, so a timing difference attributes the cost:
+#   1 = skip the Q.K dot (constant score; the K loads stay alive, folded through kkeep into s)
+#   2 = skip the softmax exp/rescale (scores used linearly: nm=m, corr=1, w=pp)
+#   3 = skip the V accumulation (V loads stay alive, folded through vkeep into s)
+#   4 = skip the K and V loads (constants) but keep the dot and the FMA
+#   5 = skip the vec_reduce_dv dispatch (write partials only); a no-op when nwg==1
+#   6 = skip the merge (the threadgroup barrier and the simd_max/simd_sum reductions)
+# Output is garbage while ablating; only timing is read. One stderr line per name at pipeline
+# creation: "fa-vec-ablate: mode N pipeline <name>". The twins are instantiated for the dk128
+# f16 wave64 family only (plain, wg32 and their 32 KB lds32 forms); any other shape keeps the
+# plain pipeline.
+#
+# Why. Ticket 07. Decode attention on the 64-lane FirePro D700 (GCN, wave64) runs
+# kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_w64_lds32 (+ kernel_flash_attn_ext_vec_reduce_dv)
+# from the XEON FA AMD path (XEON_FA_AMD=1). Orchestrator, ticket 07: Qwen3-4B Q4_K_M, card 1,
+# llama-bench -ngl 99 -p 0 -n 128 -fa 1 -d 2048 -ub 128, FA decode costs 9.28 ms per token
+# (XEON_MTL_SKIP_OPS=FLASH_ATTN_EXT: 15.804 -> 18.525 t/s), ~258 us per call x 36 layers; at
+# depth 0 it is 2.78 ms per token. KV read per token at d2048 = 36 x 8 kv heads x 128 x 2 (K,V)
+# x 2 B x 2048 = 302 MB -> ~32.5 GB/s, while the mat-vecs reach well above that and a streaming
+# kernel reads 204-206 GB/s on this card. Already tried and rejected: XEON_FA_WG_DK128_MIN_KV=1024
+# (slower), XEON_FA_AMD_NSG_128=4/16 (no win), a GQA-grouped kernel reading each K/V row once
+# (metal/0118-fa-gqa, rejected: slower everywhere; so the 4x per-query-head re-read is NOT the
+# limit). Conclusion so far: per-row work and/or the reduce dominate. This switch measures which.
+#
+# Step-1 reading (what the kernel does at Qwen3-4B decode: n_head 32, n_head_kv 8, dk=dv=128,
+# one query row, KV 2048). Grid = (ne01=1, ne02=32, ne03*NWG=1) threadgroups of simd_width*nsg
+# = 64*4 = 256 threads (nsg 16 -> /2 for wave64 -> /2 for the lds32 twin = 4); one threadgroup
+# per (query head, batch), the 8 kv heads shared by 4 query heads each. Template: DK=128, NSG=4,
+# SUBW=8, NW=64, NWG=1, so RPS=NW/SUBW=8, NG=NSG*RPS=32, GPL=1, NCK=DK4/SUBW=4, NCV=DV4/SUBW=4.
+# Each lane (tiisg 0..63) maps to sub=tiisg/8 (0..7), lch=tiisg%8 (0..7), gidx=sgitg*8+sub.
+# The KV loop (line ~104) steps j by NWG*NG=32 rows per threadgroup: each 64-lane simdgroup
+# takes RPS=8 rows, 8 lanes per row (sub), each lane covering NCK=4 of the 32 float4 of DK=128
+# (ch = lch + c*8 < DK4 always holds here, so no lane idles; orchestrator correction of the
+# first draft). Per KV row, per lane: NCK=4 K loads (deq_k =
+# dequantize_f16_t4 = one half4 load + f16->f32 convert) and 4 FMAs (dot(myq,kreg)); one
+# simd_sum (SUBW=8<NW so the shuffle-xor tree, 3 steps) for the Q.K score; 2 exps (corr, w) and
+# one max; NCV=4 V loads (deq_v) and 4 FMA (acc*corr + w*vreg); the s = s*corr + w update.
+# So per KV row per lane: 8 loads (4 K half4 + 4 V half4 = 32 half = 64 B), 8 FMAs, 2 exps,
+# 1 max, 1 simd reduction (3 shuffles), 0 barriers (the only barrier is once per dispatch, after
+# the loop, before the merge). What goes through threadgroup memory (the lds32 = 32 KB budget):
+# sh_acc[NG*SAS] = 32*33 float4 = ~16.5 KB, sh_m[NG], sh_s[NG]; written once after the loop,
+# read by the merge. vec_reduce_dv is a separate dispatch only when NWG>1 (32-way cache split);
+# at d2048 nwg==1, so it does not run here and 36 layers x 1 token = 36 barriers per token.
+# Occupancy (orchestrator, from the grid above): 32 threadgroups x 4 simdgroups = 128 wavefronts
+# per call on a 32-CU card, about one wavefront per SIMD, so little load latency can be hidden.
+# Mode 4 note: with constant K/V the compiler may also hoist the dot out of the loop.
+# Hypothesis (not proven): the cost is the per-row serial loop bound (2048 rows / 32 per lane =
+# 64 iterations, each a dependent score->exp->rescale chain) and the 2 exps per row, not the
+# 32.5 GB/s of loads; the ablation isolates which.
+#
+# Measured by: orchestrator, 2026-11-29. Engine v0.2.3-0123-avx1 (pin d81235049 + 135 patches), card 1,
+# XEON_FA_AMD=1, Qwen3-4B Q4_K_M, llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d 2048 -ub 128, 8 arms,
+# 2 rounds in reversed order, warmup discarded by llama-bench (evidence t07/fa-abl/). t/s per round:
+#   shipped 0.2.3 16.396/16.418   mode 0 16.401/16.418   FA skipped (XEON_MTL_SKIP_OPS) 19.356/19.361
+#   1 no dot 16.715/16.744  2 no exp 16.536/16.539  3 no V acc 16.493/16.488  4 no K/V loads 17.623/17.625
+#   6 no merge 16.438/16.436
+# Per token: FA 9.28 ms (16.41 -> 19.36). Removing the K/V loads saves ~4.2 ms, the dot ~1.2 ms, the exps
+# ~0.5 ms, the V accumulation ~0.3 ms, the merge ~0.1 ms; the pieces overlap, so they do not add up and
+# are not a decomposition. Reading: the loads are the largest single piece, with low occupancy (128
+# wavefronts per call); ~5 ms remains with the loads gone. Mode 0: FLASH_ATTN_EXT 1993/1993 on card 1
+# and the same rate as the shipped engine.
+diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
+--- a/ggml/src/ggml-metal/kernels/fa.metal
++++ b/ggml/src/ggml-metal/kernels/fa.metal
+@@ -10,7 +10,7 @@
+     short DK, short NSG,
+     typename k_t, short NKK, void (*deq_k)(device const k_t *, short, thread float4 &),
+     typename v_t, short NKV, void (*deq_v)(device const v_t *, short, thread float4 &),
+-    short NW = 32, short NWG = 1, short SUBWP = 0, short DVP = 0>
++    short NW = 32, short NWG = 1, short SUBWP = 0, short DVP = 0, short ABLA = 0>
+ kernel void kernel_flash_attn_ext_vec_amd(
+         constant ggml_metal_kargs_flash_attn_ext_amd & args [[buffer(0)]],
+         device const char * q     [[buffer(1)]],
+@@ -119,14 +119,26 @@
+ 
+         device const k_t * kb = (device const k_t *) (kp + (uint64_t) i11a*args.nb11);
+         float pl = 0.0f;
++        float kkeep = 0.0f; // ablate 1/4: holds the K loads so the compiler cannot drop them
+         for (short c = 0; c < NCK; ++c) {
+             const short ch = lch + c*SUBW;
+             if (ch < DK4) {
+                 float4 kreg;
+-                deq_k(kb + ch/NKK, ch%NKK, kreg);
+-                pl += dot(myq[c], kreg);
++                if (ABLA == 4) {
++                    kreg = float4(0.5f);
++                } else {
++                    deq_k(kb + ch/NKK, ch%NKK, kreg);
++                }
++                if (ABLA == 1) {
++                    kkeep += kreg.x;
++                } else {
++                    pl += dot(myq[c], kreg);
++                }
+             }
+         }
++        if (ABLA == 1) {
++            s += kkeep*1e-30f; // consume the loads through a value that is stored, never zero-tested
++        }
+         if (SUBW < NW) {
+             for (ushort o = 1; o < SUBW; o <<= 1) {
+                 pl += simd_shuffle_xor(pl, o);
+@@ -139,19 +151,37 @@
+         // the host has already divided the scale by the softcap
+         const float ps   = p*args.scale;
+         const float pp   = (args.logit_softcap != 0.0f ? args.logit_softcap*precise::tanh(ps) : ps) + mv;
+-        const float nm   = msk ? m : max(m, pp);
+-        const float corr = exp(m  - nm);
+-        const float w    = msk ? 0.0f : exp(pp - nm);
++        float nm, corr, w;
++        if (ABLA == 2) {
++            // linear softmax: no exp, no running max, no rescale
++            nm = m; corr = 1.0f; w = msk ? 0.0f : pp;
++        } else {
++            nm   = msk ? m : max(m, pp);
++            corr = exp(m  - nm);
++            w    = msk ? 0.0f : exp(pp - nm);
++        }
+ 
+         device const v_t * vb = (device const v_t *) (vp + (uint64_t) i11a*args.nb21);
++        float vkeep = 0.0f; // ablate 3/4: holds the V loads so the compiler cannot drop them
+         for (short c = 0; c < NCV; ++c) {
+             const short ch = lch + c*SUBW;
+             if (ch < DV4) {
+                 float4 vreg;
+-                deq_v(vb + ch/NKV, ch%NKV, vreg);
+-                acc[c] = acc[c]*corr + w*vreg;
++                if (ABLA == 4) {
++                    vreg = float4(0.5f);
++                } else {
++                    deq_v(vb + ch/NKV, ch%NKV, vreg);
++                }
++                if (ABLA == 3) {
++                    vkeep += vreg[0];
++                } else {
++                    acc[c] = acc[c]*corr + w*vreg;
++                }
+             }
+         }
++        if (ABLA == 3) {
++            s += vkeep*1e-30f; // consume the loads through a value that is stored, never zero-tested
++        }
+         s = s*corr + w;
+         m = nm;
+     }
+@@ -167,27 +197,36 @@
+         sh_m[gidx] = m;
+         sh_s[gidx] = s;
+     }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+-    // lane g carries group g's (m, s), so the merge is two simd reductions and every
+-    // simdgroup takes a slice, instead of simdgroup 0 walking NSG entries alone
+-    float lm = -FLT_MAX/2;
+-    for (short r = 0; r < GPL; ++r) {
+-        const short g = tiisg*GPL + r;
+-        if (g < NG) {
+-            lm = max(lm, sh_m[g]);
+-        }
+-    }
+-    const float gm = simd_max(lm);
+-
++    // ablate 6 skips the merge: no barrier, no simd_max/simd_sum, lane-local frame
++    float gm, den;
+     float fr[GPL];
+-    float den = 0.0f;
+-    for (short r = 0; r < GPL; ++r) {
+-        const short g = tiisg*GPL + r;
+-        fr[r] = g < NG ? exp(sh_m[g] - gm) : 0.0f;
+-        den  += g < NG ? fr[r]*sh_s[g] : 0.0f;
++    if (ABLA == 6) {
++        gm = m; den = s;
++        for (short r = 0; r < GPL; ++r) {
++            fr[r] = 1.0f;
++        }
++    } else {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // lane g carries group g's (m, s), so the merge is two simd reductions and every
++        // simdgroup takes a slice, instead of simdgroup 0 walking NSG entries alone
++        float lm = -FLT_MAX/2;
++        for (short r = 0; r < GPL; ++r) {
++            const short g = tiisg*GPL + r;
++            if (g < NG) {
++                lm = max(lm, sh_m[g]);
++            }
++        }
++        gm = simd_max(lm);
++
++        den = 0.0f;
++        for (short r = 0; r < GPL; ++r) {
++            const short g = tiisg*GPL + r;
++            fr[r] = g < NG ? exp(sh_m[g] - gm) : 0.0f;
++            den  += g < NG ? fr[r]*sh_s[g] : 0.0f;
++        }
++        den = simd_sum(den);
+     }
+-    den = simd_sum(den);
+ 
+     float scorr = 1.0f;
+     if (args.has_sinks) {
+@@ -358,6 +397,28 @@
+ FA_AMD_PAIR_W64_LDS("kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+ FA_AMD_PAIR_W64_LDS("kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4, block_q8_0, 8, dequantize_q8_0_t4_h2)
+ #undef FA_AMD_PAIR_W64_LDS
++
++// 0123 ablation twins: XEON_FA_VEC_ABLATE=N appends _ablN to the pipeline name, so the host
++// asks for these instead of the plain kernel. ABLA is the last template parameter; 0 (every
++// instantiation above) is the byte-identical default. Only the dk128 f16 pair the ticket
++// measures is instantiated, in the four wave64 forms the dispatch can build (plain, wg32,
++// and their 32 KB lds32 twins). Output is garbage while ablating; only timing is read.
++#define FA_AMD_ABL128_M(nsg, nwg, sfx, abla) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_" sfx "_abl" #abla)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, nwg, 8, 0, abla>;
++#define FA_AMD_ABL128(nsg, nwg, sfx) \
++    FA_AMD_ABL128_M(nsg, nwg, sfx, 1) \
++    FA_AMD_ABL128_M(nsg, nwg, sfx, 2) \
++    FA_AMD_ABL128_M(nsg, nwg, sfx, 3) \
++    FA_AMD_ABL128_M(nsg, nwg, sfx, 4) \
++    FA_AMD_ABL128_M(nsg, nwg, sfx, 5) \
++    FA_AMD_ABL128_M(nsg, nwg, sfx, 6)
++FA_AMD_ABL128(8,  1, "w64")
++FA_AMD_ABL128(4,  1, "w64_lds32")
++FA_AMD_ABL128(8, 32, "w64_wg32")
++FA_AMD_ABL128(4, 32, "w64_wg32_lds32")
++#undef FA_AMD_ABL128
++#undef FA_AMD_ABL128_M
+ 
+ // DK=72 (vision towers: qwen3vl_merger and SigLIP are 1152/16). f16 only: 72 is
+ // not a multiple of the 32-element quant block, so quantized K/V cannot occur.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5866,6 +5866,25 @@
+             pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_name);
+         }
+ 
++        // 0123: XEON_FA_VEC_ABLATE=N swaps in the _ablN twin (timing-only; output is garbage).
++        // The twin is instantiated for the dk128 f16 wave64 family only; any other shape keeps
++        // the plain pipeline. One stderr line per name, at creation.
++        static const int fa_vec_abl = []() {
++            const char * s = XEON_ENV("XEON_FA_VEC_ABLATE");
++            return s ? atoi(s) : 0;
++        }();
++        if (fa_vec_abl > 0) {
++            char abl_name[128];
++            snprintf(abl_name, sizeof(abl_name), "%s_abl%d", fa_amd_name, fa_vec_abl);
++            auto abl = ggml_metal_fa_amd_pipeline(lib, abl_name);
++            if (abl.pipeline) {
++                pipeline = abl;
++                if (ggml_metal_fa_amd_first_time("fa-vec-ablate", abl_name)) {
++                    fprintf(stderr, "fa-vec-ablate: mode %d pipeline %s\n", fa_vec_abl, abl_name);
++                }
++            }
++        }
++
+         // dispatching more threads than the pipeline admits hangs the GPU, and how many
+         // it admits depends on the K type's dequant; fall through rather than risk it
+         if (!pipeline.pipeline) {
+@@ -5895,7 +5914,7 @@
+ 
+         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03*fa_amd_nwg, props_dev->simd_width, fa_amd_nsg, 1);
+ 
+-        if (fa_amd_nwg > 1) {
++        if (fa_amd_nwg > 1 && fa_vec_abl != 5) { // ablate 5: write partials only, skip the reduce
+             ggml_metal_op_concurrency_reset(ctx);
+ 
+             ggml_metal_kargs_flash_attn_ext_vec_reduce args0 = { (int32_t) (ne1*ne2*ne3) };
