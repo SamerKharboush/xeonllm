@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.2.3] - 2026-11-29
+
+A decode-speed release for the 64-lane FirePro D700 (wave64) cards: the small-m Q4_K decode mat-vec and three small-op decode fusions become the default, and two defects the release's own gates found are fixed before shipping. The llama.cpp series is 134 patches on the pin `d81235049`; the new ones are `metal/0114`, `0115`, `0117`-`0122` and `moe/0116`.
+
+### Changed
+
+- **Decode on a wave64 card, against the shipped 0.2.2 engine:** Qwen3-8B Q4_K_M 14.73 -> 15.36-15.38 t/s, Qwen3-4B Q4_K_M 17.53-17.58 -> 18.29-18.35 t/s, card 1, `llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1`, 3 alternating rounds, warmup discarded (method in the release notes).
+- **The small-m Q4_K decode mat-vec and three small-op decode fusions are on by default** on a wave64 card (opt-outs `XEON_MV_Q4K_V3_SMALLM=0`, `XEON_MTL_FUSE_ROPE_SETROWS=0`, `XEON_MTL_FUSE_NORM_ROPE=0`, `XEON_MTL_FUSE_ADD_NORM=0`). Method: shipped 0.2.3 engine, `llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1`, card 1, warmup discarded. Qwen3-8B Q4_K_M 15.377-15.383 against 15.064-15.067 with SMALLM off; 15.375-15.380 against 15.003-15.012 with all three fusions off; 256-token greedy text identical (method in the release notes).
+- **The two-card Dynamic MoE log line counts each card's own layers** (`moe/0116`): device 0 21 layers, 609 expert slots, device 1 19 layers, 551 expert slots on the 35B, instead of 40 layers on each. Log-only.
+
+### Added
+
+- **`XEON_MTL_OP_PROFILE=1`** (`metal/0114`), a CPU-timed per-op decode profile, off by default; it changes scheduling only and its text is byte-identical (method in the release notes).
+- **`XEON_MV_Q4K_V3_SMALLM=1`** (`metal/0115`, on by default since `metal/0118`) and **`XEON_MV_Q4K_V3=5`**, the explicit four-row experiment, a measured loss.
+- **`XEON_MTL_SKIP_OPS`** (`metal/0117`), an off-by-default ablation switch; text is garbage while ablating, so only timing is read.
+
+### Fixed
+
+- **A two-card tensor split crashed with F3 on** (`metal/0121`): `llama-bench -sm tensor` on Qwen3-14B Q4_K_M exited 139 with SIGSEGV in `ggml_metal_fb_residual_take`. F3's check now uses the read-only test; F3 gives no decode gain on a tensor split (Qwen3-14B Q4_K_M tensor split tg128 10.951/10.950 against 10.966/10.972 t/s; method in the release notes).
+- **LFM3-1.7B F16 on the GPU answered gibberish from the first token with F1/F2 on** (`metal/0122`): the checks matched op types only; they now verify the links and the single use. LFM3's GPU text is byte-identical to fusions-off and to 0.2.2, and Qwen3-8B keeps the gain (15.372/15.386 against 15.015/15.019 t/s; method in the release notes).
+
+Neither bug shipped: both were caught by the release gates and fixed before the binaries were cut.
+
+### Known issues
+
+- F3 does not help on a tensor split (the numbers are under Fixed). The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. The `MCPStdioTransportTests` race remains.
+
 ## [0.2.2] - 2026-11-28
 
 A decode-speed release for the 64-lane FirePro D700 (wave64) cards: three measured decode wins become the default, and a 35B with Q4_K experts is documented as a configuration you can build. The llama.cpp series is 125 patches on the pin `d81235049`; the new ones are `metal/0108`-`0113` and `moe/0107`.
