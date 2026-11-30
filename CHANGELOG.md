@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.4] - 2026-11-30
+
+A decode-speed release for the 64-lane FirePro D700 (wave64) cards: the flash-attention decode kernel reads two KV-cache rows per lane per step by default, and a per-piece ablation switch is added for the measurements. The llama.cpp series is 137 patches on the pin `d81235049`; the new ones are `metal/0123`-`0125`.
+
+### Changed
+
+- **Decode on a wave64 card, default against the 0.2.3 path (`XEON_FA_VEC_ROWS=1`) on the shipped 0.2.4 engine:** Qwen3-4B Q4_K_M 16.420-16.424 against 16.511-16.513 t/s at context depth 2048, card 1, `XEON_FA_AMD=1`, `llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1 -d 2048 -ub 128`, 3 alternating rounds, warmup discarded (method in the release notes).
+- **Two KV-cache rows per lane in the flash-attention decode kernel are on by default** on a wave64 card (opt-out `XEON_FA_VEC_ROWS=1`; `XEON_FA_VEC_ROWS=4` exists and is slower). The gain grows with context length and is level at an empty context; depths above 4096 were not measured. Method: dev build, `llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128`, card 1, warmup discarded. Qwen3-4B Q4_K_M 16.423/16.421 against 16.532/16.529 t/s at d2048, 14.814/14.817 against 15.018/15.019 at d4096; 256-token greedy text identical (method in the release notes).
+- **The other decode defaults are unchanged since 0.2.3** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack); R2 confirms each still takes effect.
+
+### Added
+
+- **`XEON_FA_VEC_ABLATE=N`** (`metal/0123`), an off-by-default diagnostic timing switch inside the flash-attention decode kernel; each value 1..6 removes one piece of the per-row loop, and output is garbage while it is set, so only timing is read.
+
+### Known issues
+
+- F3 does not help on a tensor split (the numbers are in 0.2.3's notes). The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. The `MCPStdioTransportTests` race remains.
+
 ## [0.2.3] - 2026-11-29
 
 A decode-speed release for the 64-lane FirePro D700 (wave64) cards: the small-m Q4_K decode mat-vec and three small-op decode fusions become the default, and two defects the release's own gates found are fixed before shipping. The llama.cpp series is 134 patches on the pin `d81235049`; the new ones are `metal/0114`, `0115`, `0117`-`0122` and `moe/0116`.
