@@ -1,0 +1,97 @@
+# 0128: XEON_FA_VEC_NWG=4 by default for deep decode on wave64 (owner-side decision, orchestrator 2026-11-30)
+#
+# What. One parse/gate change in ggml-metal-ops.cpp, nothing else: the 0126 XEON_FA_VEC_NWG env
+# parse becomes the 0125 cached tri-state rule, and the default is decided per call against the
+# device and the KV depth:
+#   XEON_FA_VEC_NWG unset -> 4 on a wave64 device (simd width 64, the 0125 test) at ne11 >= 3072,
+#     1 elsewhere
+#   "1" -> 1 always (the exact 0126 plain pipeline, the opt-out)
+#   "2"/"4"/"8" -> as 0126 (explicit G at any ne11 >= 1024)
+#   anything else -> the default
+# All 0126 legality conditions stay (ne01 == 1, !has_sinks, simd width 32/64, ne11 >= 1024, the
+# _rows2_gG twin found, ROWS != 1). When XEON_FA_VEC_ABLATE is set (non-zero) the default does not
+# apply, so ablation keeps timing the plain pipeline; an explicit "2"/"4"/"8" still may. With
+# XEON_FA_VEC_ROWS=1 the shape switches are ignored as before, but the "ROWS=1, shape switches
+# ignored" note is for explicit settings only: the default G prints nothing. The threshold 3072
+# is the named constant fa_vec_nwg_deep. One stderr line per pipeline name at creation,
+# "fa-vec-shape: subw 8 nwg 4 pipeline <name>", now also on default runs at depth.
+#
+# Why. Ticket 07, owner-side decision taken by the orchestrator 2026-11-30. metal/0126 (committed
+# 152bee8) added XEON_FA_VEC_NWG=G twins (_rows2_g2/_g4/_g8 of the dk128 f16 wave64 vec_amd decode
+# pipelines), off by default, gated on ne01 == 1, !has_sinks, simd width 32/64, ne11 >= 1024;
+# metal/0127 (6ccb1f5) clamps the ROWS loop's past-the-end rows. Measured, card 1, XEON_FA_AMD=1,
+# Qwen3-4B Q4_K_M, llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128, arms rotated over 2
+# rounds, warmup discarded by llama-bench; engines v0.2.4-0126b/c-avx1 (pin d81235049 + 138
+# patches); t/s r1/r2:
+#   d2048: G=1 16.515/16.516, G=4 16.430/16.431 (G=4 loses)
+#   d3072: G=1 15.714/15.715, G=4 15.945/15.955
+#   d4096: G=1 14.999/14.998, G=4 15.367/15.368, G=2 15.285/15.283
+# FLASH_ATTN_EXT 1994/1994 at G=2/4/8; 256-token 4B text with G=4 byte-identical to G=1
+# (a3f98f72). The crossover lies between d2048 and d3072, so the default starts at 3072.
+#
+# Opt-out. XEON_FA_VEC_NWG=1 restores the 0126 plain pipeline exactly.
+#
+# Measured by: orchestrator. Engine v0.2.4-0128-avx1 (pin d81235049 + 140 patches), card 1,
+# XEON_FA_AMD=1, Q4_K_M, llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128, arms rotated
+# over 2 rounds, warmup discarded; t/s r1/r2, opt-out (XEON_FA_VEC_NWG=1) vs default:
+#   4B d2048 16.514/16.511 vs 16.501/16.509 (same kernel: no _g4 line below the threshold)
+#   4B d3072 15.706/15.708 vs 15.948/15.952 (default prints the _rows2_g4 pipeline line)
+#   4B d4096 14.991/14.991 vs 15.367/15.363
+#   8B d4096 13.224/13.227 vs 13.496/13.496
+# FLASH_ATTN_EXT 1994/1994 on card 1 with the default and with the opt-out.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5900,28 +5900,44 @@
+         }
+ 
+         // 0126: XEON_FA_VEC_SUBW=S (16) and XEON_FA_VEC_NWG=G (2/4/8) append _sS / _gG to the
+-        // _rows2 name; either or both, off by default. G runs only where the split path above is
+-        // legal; elsewhere the twin is built with G=1. ROWS=1 (XEON_FA_VEC_ROWS=1) ignores them
+-        // (one stderr note); a missing twin (any other shape, or a value outside the sets)
++        // _rows2 name. 0128: XEON_FA_VEC_NWG follows the 0125 tri-state: unset -> 4 on a wave64
++        // device (simd width 64) at ne11 >= 3072, 1 elsewhere; "1" -> the plain pipeline
++        // (opt-out); "2"/"4"/"8" -> as 0126 (any ne11 >= 1024); anything else -> the default.
++        // Only the env parse is cached; the default is re-decided per call. XEON_FA_VEC_ABLATE
++        // (non-zero) suppresses the default so ablation keeps timing the plain pipeline; an
++        // explicit "2"/"4"/"8" still applies. G runs only where the split path above is legal;
++        // elsewhere the twin is built with G=1. ROWS=1 (XEON_FA_VEC_ROWS=1) ignores the shape
++        // switches (one stderr note, explicit settings only); a missing twin (any other shape)
+         // silently keeps the 0125 pipeline. S=4 is not instantiated: over the threadgroup limit.
+         static const int fa_vec_subw = []() {
+             const char * s = XEON_ENV("XEON_FA_VEC_SUBW");
+             return s ? atoi(s) : 8;
+         }();
+-        static const int fa_vec_nwg = []() {
++        static const int fa_vec_nwg = []() -> int {
+             const char * s = XEON_ENV("XEON_FA_VEC_NWG");
+-            return s ? atoi(s) : 1;
++            if (s == nullptr) return -1;
++            if (s[0] == '1' && s[1] == '\0') return 1;
++            if (s[0] == '2' && s[1] == '\0') return 2;
++            if (s[0] == '4' && s[1] == '\0') return 4;
++            if (s[0] == '8' && s[1] == '\0') return 8;
++            return -1;
+         }();
++        // 0128: the G=4 default starts at this KV depth; 3072 is the measured crossover
++        // (metal/0126: G=4 loses at d2048, 16.430 vs 16.515 t/s, and wins at d3072, 15.945 vs
++        // 15.714, and d4096, 15.367 vs 14.999).
++        static const int fa_vec_nwg_deep = 3072;
++        const int fa_vec_nwg_on = fa_vec_nwg > 0 ? fa_vec_nwg
++            : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 || ne11 < fa_vec_nwg_deep ? 1 : 4);
+         // the split needs one query row, no sinks, a 32/64-wide simd and a deep enough cache
+         // (ne11 >= 1024, the tested domain of the wg32 split): below that a G twin leaves some
+         // simdgroup or whole workgroup with no KV row (jstride = G*NSG*(64/S) > n_kv), and that
+         // empty partition is the kv=113 NaN. An unusable G degrades to 1, never a missing twin.
+-        const int fa_vec_g = fa_vec_nwg != 1 && ne01 == 1 && !has_sinks &&
++        const int fa_vec_g = fa_vec_nwg_on != 1 && ne01 == 1 && !has_sinks &&
+                              (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
+                              ne11 >= 1024
+-                           ? fa_vec_nwg : 1;
++                           ? fa_vec_nwg_on : 1;
+         if (fa_vec_rows_on == 1) {
+-            if ((fa_vec_subw != 8 || fa_vec_nwg != 1) &&
++            if ((fa_vec_subw != 8 || fa_vec_nwg > 1) &&
+                 ggml_metal_fa_amd_first_time("fa-vec-shape", "rows1")) {
+                 fprintf(stderr, "fa-vec-shape: ROWS=1, shape switches ignored\n");
+             }
