@@ -1,0 +1,75 @@
+# 0125: XEON_FA_VEC_ROWS=2 by default on wave64 (owner-side decision, orchestrator 2026-11-30)
+#
+# What. One parse change in ggml-metal-ops.cpp, nothing else: the 0124 XEON_FA_VEC_ROWS env
+# parse becomes the 0120 cached tri-state rule, and the default is decided per call against the
+# device (wave64 = simd width 64, the same test 0120 uses):
+#   XEON_FA_VEC_ROWS unset -> 2 on a wave64 device, 1 elsewhere
+#   "1" -> 1 (the exact plain pipeline, the opt-out)
+#   "2"/"4" -> as 0124
+#   anything else -> the default
+# When XEON_FA_VEC_ABLATE is set (non-zero) the ROWS default does not apply, so ablation keeps
+# timing the plain pipeline; an explicit "2"/"4" still may. The 0124 fallback stays: if the
+# _rowsR pipeline is not found (non-dk128/f16 shapes) the plain pipeline runs. One stderr line
+# per name at pipeline creation is kept.
+#
+# Why. Ticket 07, owner-side decision taken by the orchestrator 2026-11-30. 0124 measured
+# (engine v0.2.3-0124-avx1, pin d81235049 + 136 patches, card 1, XEON_FA_AMD=1, llama-bench
+# -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128, arms rotated over 2 rounds, warmup discarded by
+# llama-bench), t/s per round R=1 / R=2:
+#   4B Q4_K_M d0     18.311/18.329  vs  18.301/18.305
+#   4B Q4_K_M d2048  16.423/16.421  vs  16.532/16.529
+#   4B Q4_K_M d4096  14.814/14.817  vs  15.018/15.019
+#   8B Q4_K_M d2048  14.343/14.369  vs  14.491/14.490
+# After the tail-mask hardening (v0.2.3-0124b-avx1): FLASH_ATTN_EXT 1993/1993 on card 1 at R=1
+# and R=2; 256-token greedy text of 4B and 8B byte-identical R=1 vs R=2.
+#
+# Opt-out. XEON_FA_VEC_ROWS=1 restores the 0124 plain pipeline exactly.
+#
+# Measured by: orchestrator, pending.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5866,21 +5866,35 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_name);
+         }
+ 
+-        // 0124: XEON_FA_VEC_ROWS=ROWS swaps in the _rowsR twin (ROWS in {2,4}; unset/1 = plain
+-        // pipeline, byte-identical). The twin is instantiated for the dk128 f16 wave64 family
+-        // only; any other shape keeps the plain pipeline. One stderr line per name, at creation.
+-        static const int fa_vec_rows = []() {
++        // 0125: XEON_FA_VEC_ROWS unset -> 2 on a wave64 device (simd width 64), 1 elsewhere;
++        // "1" -> the plain pipeline (opt-out); "2"/"4" -> as 0124; anything else -> the default.
++        // Only the env parse is cached; the default is re-decided per call against the device.
++        // XEON_FA_VEC_ABLATE (non-zero) suppresses the default so ablation keeps timing the
++        // plain pipeline; an explicit "2"/"4" still applies. The twin is instantiated for the
++        // dk128 f16 wave64 family only; any other shape keeps the plain pipeline (fallback
++        // below). One stderr line per name, at creation.
++        static const int fa_vec_rows = []() -> int {
+             const char * s = XEON_ENV("XEON_FA_VEC_ROWS");
+-            return s ? atoi(s) : 1;
++            if (s == nullptr) return -1;
++            if (s[0] == '1' && s[1] == '\0') return 1;
++            if (s[0] == '2' && s[1] == '\0') return 2;
++            if (s[0] == '4' && s[1] == '\0') return 4;
++            return -1;
++        }();
++        static const int fa_vec_rows_abl = []() {
++            const char * s = XEON_ENV("XEON_FA_VEC_ABLATE");
++            return s ? atoi(s) : 0;
+         }();
+-        if (fa_vec_rows > 1) {
++        const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
++            : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
++        if (fa_vec_rows_on > 1) {
+             char rows_name[128];
+-            snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows);
++            snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows_on);
+             auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
+             if (rows.pipeline) {
+                 pipeline = rows;
+                 if (ggml_metal_fa_amd_first_time("fa-vec-rows", rows_name)) {
+-                    fprintf(stderr, "fa-vec-rows: ROWS %d pipeline %s\n", fa_vec_rows, rows_name);
++                    fprintf(stderr, "fa-vec-rows: ROWS %d pipeline %s\n", fa_vec_rows_on, rows_name);
+                 }
+             }
+         }
