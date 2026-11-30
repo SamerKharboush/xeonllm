@@ -1,0 +1,65 @@
+# 0127: clamp the oob tail row in the SHIPPED flash-attention vec_amd decode kernel
+#      (the ROWS>1 batched loop)
+#
+# What. Kernel-only, one edit inside the ROWS>1 batched loop of
+# kernel_flash_attn_ext_vec_amd (fa.metal), the loop metal/0124 added and metal/0125 made the
+# wave64 default (XeonLLM 0.2.4). Nothing else changes: the ROWS==1 path and every other kernel
+# stay byte-identical, and because the 0124/0126 twins (_rows2/_rows4 and the _sS/_gG shape twins)
+# are all instantiations of this one template, the fix covers every one of them at once.
+#   oob row index. The tail row jr = j + r*jstride >= n_kv (oob) used to set i11 = jr, so
+#   i11a = i11 < 0 ? 0 : i11 did NOT clamp it, and both K (kp + i11a*args.nb11) and V
+#   (vp + i11a*args.nb21) were loaded from up to one jstride rows past n_kv -- at full context
+#   (n_kv == cache length) past the end of the layer's K/V view. Now an oob row reads row 0
+#   (which always exists, n_kv >= 1); the sparse -1 padded-slot path is untouched (i11a still
+#   clamps i11 < 0 to 0).
+#     -  const int i11 = has_sparse ? (oob ? -1 : pidx[jr]) : jr;
+#     +  const int i11 = oob ? 0 : (has_sparse ? pidx[jr] : jr);
+#
+# Why. Ticket 07, correctness of the shipped default. metal/0126 (card 1, engine v0.2.4-0126-avx1)
+# saw the split forms fail only at kv=113 with "NaN at index 384..406": the past-the-end ROWS tail
+# V read hit NaN data and 0*NaN poisoned the result. metal/0126 gated G to ne11 >= 1024 so the
+# split forms stay clear of that domain, but the out-of-bounds read is in the default ROWS=2 kernel
+# itself, hit whenever n_kv is not a multiple of the loop stride and the past-the-end rows fall
+# outside the K/V view's backing. This patch removes the out-of-bounds read.
+#
+# Tried and rejected: a second edit that also dropped masked rows from the V accumulation
+# (va += msk[r] ? float4(0.0f) : w[r]*vreg[r][c]; instead of va += w[r]*vreg[r][c];), to stop
+# 0*NaN poisoning through a masked row. With the oob clamp no load addresses a row >= n_kv, and
+# every in-range row is either written by the model (finite) or zero, because the KV cache buffer
+# is cleared at allocation and on clear (src/llama-kv-cache.cpp:327 and :431,
+# ggml_backend_buffer_clear(buf, 0)), so 0*V cannot meet a NaN through a masked row. The select
+# was slower and is removed. Measured (orchestrator, card 1, XEON_FA_AMD=1, Qwen3-4B Q4_K_M,
+# llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128, rotated 2 rounds, warmup discarded;
+# control = v0.2.4-0126c-avx1, whose default kernel is the 0.2.4 one): with the select, d2048
+# 16.386/16.384 vs control 16.516/16.518, d4096 14.805/14.801 vs 14.998/14.999 -- the select cost
+# 0.13 t/s at d2048 and 0.19 at d4096. FLASH_ATTN_EXT 1994/1994 and 4B/8B 256-token texts
+# byte-identical to control (a3f98f72, 3a0f652c) with the select; the clamp alone is a strict
+# subset of that change (it only redirects an already-masked row's address to row 0).
+#
+# Numerics. The oob row is masked (msk[r] = oob || ..., w[r] = 0 by select, sw and nm skip it by
+# select/if), so it never contributes; the only change is that its K/V load now reads row 0 instead
+# of an out-of-view row. For finite data the result is unchanged bit-for-bit. No reassociation, no
+# tolerance change.
+#
+# Measured by: orchestrator. Clamp only, engine v0.2.4-0127b-avx1 (pin d81235049 + 139 patches)
+# vs control v0.2.4-0126c-avx1 (the 0.2.4 default kernel), card 1, XEON_FA_AMD=1, Qwen3-4B
+# Q4_K_M, llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128, rotated 2 rounds, warmup
+# discarded, t/s r1/r2: d2048 16.511/16.512 vs 16.517/16.518; d4096 14.990/14.989 vs
+# 14.997/14.998 (difference 0.006-0.008 t/s, at the run-noise edge, sd <= 0.007).
+# FLASH_ATTN_EXT 1994/1994 on card 1; 256-token greedy texts of 4B and 8B through llama-server
+# byte-identical to control (a3f98f72, 3a0f652c).
+diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
+index 49261f29e..fc4a6956a 100644
+--- a/ggml/src/ggml-metal/kernels/fa.metal
++++ b/ggml/src/ggml-metal/kernels/fa.metal
+@@ -200,7 +200,9 @@ kernel void kernel_flash_attn_ext_vec_amd(
+             for (short r = 0; r < ROWS; ++r) {
+                 const int jr = j + r*jstride;
+                 const bool oob = jr >= n_kv; // 0124: tail rows past n_kv are fully masked
+-                const int i11 = has_sparse ? (oob ? -1 : pidx[jr]) : jr;
++                // 0127: an oob row must not address a row >= n_kv; row 0 always exists (n_kv >= 1).
++                // The sparse -1 padded-slot handling is unchanged (i11a clamps i11 < 0 to 0 below).
++                const int i11 = oob ? 0 : (has_sparse ? pidx[jr] : jr);
+                 const float mv = (oob || (has_sparse && i11 < 0)) ? -MAXHALF
+                                : (args.has_mask ? (float) pm[i11] : 0.0f);
+                 msk[r] = oob || mv <= -1e30f; // a row past n_kv never weighs in (orchestrator)
