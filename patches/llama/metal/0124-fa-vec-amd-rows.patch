@@ -1,0 +1,209 @@
+# 0124: XEON_FA_VEC_ROWS=R, a memory-level-parallel twin of the flash-attention vec_amd decode kernel
+#
+# What. XEON_FA_VEC_ROWS=R (unset/1 = exact current pipeline and output, byte-identical kernel
+# choice). R in {2, 4}: a separate pipeline twin whose host_name is the plain one with a _rowsR
+# suffix, so value 1 never touches the default pipeline. The twin is the same
+# kernel_flash_attn_ext_vec_amd template with one extra trailing parameter ROWS; ROWS==1 is the
+# byte-identical default, ROWS>1 runs the batched loop below. Each simdgroup iteration processes
+# R row-groups: first issue ALL K loads (and V loads) of R rows into registers, then do the R dots,
+# R shuffle reductions, one online-softmax update over the R scores (one max over them, then one
+# rescale of acc for the batch), then the R V FMAs. The loop stride becomes R*NWG*NG; the tail
+# (n_kv not a multiple) and the mask are handled exactly like the current loop. One stderr line
+# per name at pipeline creation: "fa-vec-rows: R pipeline <name>". The twins are instantiated for
+# the dk128 f16 wave64 family only (plain, wg32 and their 32 KB lds32 forms); any other shape
+# keeps the plain pipeline. 0123's ablation switch keeps working on the default pipeline; the two
+# are not combined.
+#
+# Why. Ticket 07. Decode attention on the 64-lane FirePro D700 (GCN, wave64) runs
+# kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_w64_lds32 (+ kernel_flash_attn_ext_vec_reduce_dv)
+# from the XEON FA AMD path (XEON_FA_AMD=1). Orchestrator, ticket 07: at Qwen3-4B decode the grid
+# is 32 threadgroups x 4 simdgroups of 64 lanes = 128 wavefronts per call on 32 CUs, about one
+# wavefront per SIMD, so little load latency is hidden. Each simdgroup takes 8 KV rows per
+# iteration (8 lanes per row, 4 half4 per lane for K and 4 for V) and the loads of a row are
+# consumed right after they are issued (dot -> 3-step shuffle reduce -> exp -> V FMA). The
+# ablation (card 1, 4B, d2048) costs FA 9.28 ms/token; removing the K/V loads saves ~4.2 ms, the
+# dot ~1.2 ms, the exps ~0.5, the V acc ~0.3, the merge ~0.1 (overlapping). The loads dominate.
+# Splitting KV over more threadgroups (XEON_FA_WG_DK128_MIN_KV=1024, the wg32 form + vec_reduce_dv)
+# was SLOWER (4B d2048 15.80 -> 14.27 t/s), and a GQA kernel reading each row once was slower; so
+# more dispatched work is not the answer here. This twin instead issues R rows' loads up front so
+# the per-row dependency chain (load -> dot -> reduce -> exp -> FMA) is overlapped across R rows.
+#
+# Design. The R rows a lane owns are j, j+stride, ..., j+(R-1)*stride with stride = NWG*NG, so
+# each row still lands on the same (simdgroup, sub) as today and the merge is unchanged. All K
+# loads for the R rows issue first into kreg[R][NCK], then the R dots and R shuffle reductions,
+# then one batched online-softmax update, then all V loads issue into vreg[R][NCV] and the R V
+# FMAs run. The batched update is an exact online softmax: nm = max over the R running maxes and
+# the R new scores, corr = exp(m - nm), w_r = exp(pp_r - nm), acc = acc*corr + sum_r w_r*vreg_r,
+# s = s*corr + sum_r w_r. Reordering the rescale (one per batch instead of one per row) is the
+# only numerical difference; it stays inside the FLASH_ATTN_EXT 5e-4 NMSE tolerance.
+#
+# Measured by: orchestrator, 2026-11-30. Engine v0.2.3-0124-avx1 (pin d81235049 + 136 patches), card 1,
+# XEON_FA_AMD=1, llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128, R arms rotated over 2 rounds,
+# warmup discarded by llama-bench (evidence t07/fa-rows/). t/s per round, R=1 (default) / R=2 / R=4:
+#   4B Q4_K_M d0     18.311/18.329   18.301/18.305   18.178/18.187
+#   4B Q4_K_M d2048  16.423/16.421   16.532/16.529   16.248/16.245
+#   4B Q4_K_M d4096  14.814/14.817   15.018/15.019   14.645/14.644
+#   8B Q4_K_M d2048  14.343/14.369   14.491/14.490   13.807/13.851
+# R=2 gains with depth and is level at d0; R=4 loses everywhere (register pressure, not measured).
+# The orchestrator then masked rows past n_kv explicitly (msk = oob || ...) and rebuilt (v0.2.3-0124b-avx1):
+# FLASH_ATTN_EXT 1993/1993 on card 1 at R=1 and R=2; 256-token greedy text of 4B and 8B byte-identical
+# R=1 vs R=2. Depths above 4096 not measured (deep prefill on these cards is kept short). Off by default.
+diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
+--- a/ggml/src/ggml-metal/kernels/fa.metal	2026-11-29 23:38:56
++++ b/ggml/src/ggml-metal/kernels/fa.metal	2026-11-29 23:49:06
+@@ -10,7 +10,8 @@
+     short DK, short NSG,
+     typename k_t, short NKK, void (*deq_k)(device const k_t *, short, thread float4 &),
+     typename v_t, short NKV, void (*deq_v)(device const v_t *, short, thread float4 &),
+-    short NW = 32, short NWG = 1, short SUBWP = 0, short DVP = 0, short ABLA = 0>
++    short NW = 32, short NWG = 1, short SUBWP = 0, short DVP = 0, short ABLA = 0,
++    short ROWS = 1>
+ kernel void kernel_flash_attn_ext_vec_amd(
+         constant ggml_metal_kargs_flash_attn_ext_amd & args [[buffer(0)]],
+         device const char * q     [[buffer(1)]],
+@@ -100,7 +101,10 @@
+ 
+     // sparse walks the compacted index list instead of the whole cache; a padded slot is -1
+     const int n_kv = has_sparse ? args.n_kv_max_padded : args.ne11;
++    // 0124: ROWS rows per iteration, all K then all V loads issued before any dot/FMA
++    const int jstride = NWG*NG;
+ 
++    if (ROWS == 1) { // 0124: default single-row pipeline, byte-identical
+     for (int j = (iwg*NSG + sgitg)*RPS + sub; j < n_kv; j += NWG*NG) {
+         const int i11 = has_sparse ? pidx[j] : j;
+ 
+@@ -185,6 +189,80 @@
+         s = s*corr + w;
+         m = nm;
+     }
++    } else { // 0124: batched ROWS-row pipeline
++        for (int j = (iwg*NSG + sgitg)*RPS + sub; j < n_kv; j += ROWS*jstride) {
++            float4 kreg[ROWS][NCK];
++            float4 vreg[ROWS][NCV];
++            float  pp[ROWS];
++            bool   msk[ROWS];
++            bool   any = false;
++            // issue all K loads of the ROWS rows first, then all V loads
++            for (short r = 0; r < ROWS; ++r) {
++                const int jr = j + r*jstride;
++                const bool oob = jr >= n_kv; // 0124: tail rows past n_kv are fully masked
++                const int i11 = has_sparse ? (oob ? -1 : pidx[jr]) : jr;
++                const float mv = (oob || (has_sparse && i11 < 0)) ? -MAXHALF
++                               : (args.has_mask ? (float) pm[i11] : 0.0f);
++                msk[r] = oob || mv <= -1e30f; // a row past n_kv never weighs in (orchestrator)
++                any = any || !msk[r];
++                const int i11a = i11 < 0 ? 0 : i11;
++                device const k_t * kb = (device const k_t *) (kp + (uint64_t) i11a*args.nb11);
++                float pl = 0.0f;
++                for (short c = 0; c < NCK; ++c) {
++                    const short ch = lch + c*SUBW;
++                    if (ch < DK4) {
++                        deq_k(kb + ch/NKK, ch%NKK, kreg[r][c]);
++                        pl += dot(myq[c], kreg[r][c]);
++                    }
++                }
++                if (SUBW < NW) {
++                    for (ushort o = 1; o < SUBW; o <<= 1) {
++                        pl += simd_shuffle_xor(pl, o);
++                    }
++                } else {
++                    pl = simd_sum(pl);
++                }
++                const float ps = pl*args.scale;
++                pp[r] = (args.logit_softcap != 0.0f ? args.logit_softcap*precise::tanh(ps) : ps) + mv;
++                device const v_t * vb = (device const v_t *) (vp + (uint64_t) i11a*args.nb21);
++                for (short c = 0; c < NCV; ++c) {
++                    const short ch = lch + c*SUBW;
++                    if (ch < DV4) {
++                        deq_v(vb + ch/NKV, ch%NKV, vreg[r][c]);
++                    }
++                }
++            }
++            if (!any) {
++                continue;
++            }
++            // one batched online-softmax update over the ROWS scores
++            float nm = m;
++            for (short r = 0; r < ROWS; ++r) {
++                if (!msk[r]) {
++                    nm = max(nm, pp[r]);
++                }
++            }
++            const float corr = exp(m - nm);
++            float w[ROWS];
++            float sw = 0.0f;
++            for (short r = 0; r < ROWS; ++r) {
++                w[r] = msk[r] ? 0.0f : exp(pp[r] - nm);
++                sw += w[r];
++            }
++            for (short c = 0; c < NCV; ++c) {
++                const short ch = lch + c*SUBW;
++                if (ch < DV4) {
++                    float4 va = float4(0.0f);
++                    for (short r = 0; r < ROWS; ++r) {
++                        va += w[r]*vreg[r][c];
++                    }
++                    acc[c] = acc[c]*corr + va;
++                }
++            }
++            s = s*corr + sw;
++            m = nm;
++        }
++    }
+ 
+     // publish this simdgroup's partials (acc, m, s) and merge in simdgroup 0
+     for (short c = 0; c < NCV; ++c) {
+@@ -420,6 +497,24 @@
+ #undef FA_AMD_ABL128
+ #undef FA_AMD_ABL128_M
+ 
++// 0124 rows twins: XEON_FA_VEC_ROWS=ROWS appends _rowsR to the pipeline name, so the host asks for
++// these instead of the plain kernel. ROWS is the last template parameter; 1 (every instantiation
++// above) is the byte-identical default. Only the dk128 f16 pair the ticket measures is
++// instantiated, in the four wave64 forms the dispatch can build (plain, wg32, and their 32 KB
++// lds32 twins). ROWS=1 is not emitted; the host treats unset/1 as the plain pipeline.
++#define FA_AMD_ROWS128_M(nsg, nwg, sfx, rows) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_" sfx "_rows" #rows)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, nwg, 8, 0, 0, rows>;
++#define FA_AMD_ROWS128(nsg, nwg, sfx) \
++    FA_AMD_ROWS128_M(nsg, nwg, sfx, 2) \
++    FA_AMD_ROWS128_M(nsg, nwg, sfx, 4)
++FA_AMD_ROWS128(8,  1, "w64")
++FA_AMD_ROWS128(4,  1, "w64_lds32")
++FA_AMD_ROWS128(8, 32, "w64_wg32")
++FA_AMD_ROWS128(4, 32, "w64_wg32_lds32")
++#undef FA_AMD_ROWS128
++#undef FA_AMD_ROWS128_M
++
+ // DK=72 (vision towers: qwen3vl_merger and SigLIP are 1152/16). f16 only: 72 is
+ // not a multiple of the 32-element quant block, so quantized K/V cannot occur.
+ // DV4=18 is not a power of two, so the auto subw would break the shuffle reduction;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-11-29 23:38:56
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-11-29 23:49:06
+@@ -5866,6 +5866,25 @@
+             pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_name);
+         }
+ 
++        // 0124: XEON_FA_VEC_ROWS=ROWS swaps in the _rowsR twin (ROWS in {2,4}; unset/1 = plain
++        // pipeline, byte-identical). The twin is instantiated for the dk128 f16 wave64 family
++        // only; any other shape keeps the plain pipeline. One stderr line per name, at creation.
++        static const int fa_vec_rows = []() {
++            const char * s = XEON_ENV("XEON_FA_VEC_ROWS");
++            return s ? atoi(s) : 1;
++        }();
++        if (fa_vec_rows > 1) {
++            char rows_name[128];
++            snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows);
++            auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
++            if (rows.pipeline) {
++                pipeline = rows;
++                if (ggml_metal_fa_amd_first_time("fa-vec-rows", rows_name)) {
++                    fprintf(stderr, "fa-vec-rows: ROWS %d pipeline %s\n", fa_vec_rows, rows_name);
++                }
++            }
++        }
++
+         // 0123: XEON_FA_VEC_ABLATE=N swaps in the _ablN twin (timing-only; output is garbage).
+         // The twin is instantiated for the dk128 f16 wave64 family only; any other shape keeps
+         // the plain pipeline. One stderr line per name, at creation.
