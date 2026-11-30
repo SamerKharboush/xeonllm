@@ -1,0 +1,276 @@
+# 0126: XEON_FA_VEC_SUBW / XEON_FA_VEC_NWG, a shape sweep of the flash-attention vec_amd decode kernel
+#
+# What. Two off-by-default env switches on the dk128 f16 wave64 decode family, each selecting a
+# separate pipeline twin whose host_name is the 0125 _rows2 name with shape suffixes appended, so
+# the default pipeline is never touched:
+#   XEON_FA_VEC_SUBW=S, S in {16} (unset/8 = current). NCK=NCV=DK4/S float4 per lane, so
+#     S=16 -> 2+2 float4 per lane, RPS=4 rows per simdgroup, 4 shuffle steps. S=4 is NOT
+#     offered: its sh_acc is 64*33 float4 = 33792 B (+512 B sh_m/sh_s) at nsg 4, over the
+#     32768 B a threadgroup gets here, so the driver refuses the pipeline (see Why).
+#   XEON_FA_VEC_NWG=G, G in {2, 4, 8} (unset/1 = current). The existing host split path: each
+#     workgroup takes a strided slice of the KV (the kernel's iwg = tgpig[2]%NWG), writes
+#     unnormalized partials into the tmp buffer, then kernel_flash_attn_ext_vec_reduce merges
+#     them with that nwg. G applies only where that path is legal (ne01 == 1, no sinks, simd
+#     width 32 or 64, and ne11 >= 1024, the wg32 split's tested depth); anywhere else the twin
+#     is built with G=1, never with G>1.
+# Either or both may be set. The twin name is the 0125 _rows2 name + "_s<S>" if S!=8 + "_g<G>"
+# if G!=1, e.g. kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_w64_lds32_rows2_s16,
+# ..._rows2_g4, ..._rows2_s16_g4. Every (S in {8,16}) x (G in {1,2,4,8}) except (8,1) has its
+# own twin in both wave64 forms the dispatch builds (plain w64, nsg 8; and w64_lds32, nsg 4):
+# 7 combinations x 2 forms = 14 instantiations. (8,1) is the existing 0125 _rows2 pipeline.
+# If XEON_FA_VEC_ROWS=1 forces the plain pipeline the shape switches do nothing (one stderr note:
+# "fa-vec-shape: ROWS=1, shape switches ignored"). If a twin is missing (any other shape, or a
+# value outside the sets) the 0125 pipeline runs, silently. One stderr line per pipeline name at
+# creation: "fa-vec-shape: subw S nwg G pipeline <name>".
+#
+# Why. Ticket 07. Decode attention on the 64-lane FirePro D700 (GCN wave64) runs
+# kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_w64_lds32_rows2 (metal/0124 batched-rows twin,
+# default by 0125) from the XEON_FA_AMD=1 path. Orchestrator, ticket 07: at Qwen3-4B decode
+# (n_head 32, n_head_kv 8, dk=dv=128, one query row, KV 2048) the grid is 32 threadgroups x
+# 4 simdgroups = 128 wavefronts on 32 CUs, about one wave per SIMD; each simdgroup takes 8 KV
+# rows per iteration (SUBW=8 lanes per row, 4 half4 per lane for K and 4 for V). Ablation
+# (metal/0123, card 1, 4B, d2048): FA 9.28 ms/token; removing the K/V loads saves ~4.2 ms, the
+# dot ~1.2, exps ~0.5, V acc ~0.3, merge ~0.1 -- loads dominate. Rows 2 (0124/0125): 4B d2048
+# 16.423 -> 16.532 t/s, d4096 14.814 -> 15.018 (dev build); rows 4 lost everywhere. KV split to
+# 32 workgroups (XEON_FA_WG_DK128_MIN_KV=1024 -> the wg32 form + vec_reduce_dv) was SLOWER (4B
+# d2048 15.80 -> 14.27). NWG between 1 and 32 has NEVER been tried on this kernel;
+# XEON_FA_AMD_NSG_128=4/16 gave no win; SUBW other than 8 has never been tried at dk128.
+# This sweep tries the two untried axes: fewer lanes per KV row (wider rows per simdgroup, more
+# independent loads in flight) and a MODEST KV split (2/4/8 workgroups, not 32).
+# First card run (orchestrator, engine v0.2.4-0126-avx1): S=8/16 with G=1 pass 1994/1994; every
+# G>1 arm fails only the sinks=1 cases (ERR ~0.95-0.99), because the first cut set fa_amd_nwg
+# without the ne01/!has_sinks gate the existing split path has; and S=4 never ran at all (no
+# "fa-vec-shape:" line, bench equal to the default): sh_acc[NG*SAS] at S=4, nsg 4 is
+# 64*33 float4 = 33792 B, plus 512 B sh_m/sh_s, over the 32768 B threadgroup limit
+# (props_dev->max_theadgroup_memory_size = dev->mtl_device.maxThreadgroupMemoryLength), so
+# newComputePipelineStateWithFunction fails and ggml_metal_fa_amd_pipeline caches the refusal.
+# The sinks gate and the S=4 drop landed in v0.2.4-0126b-avx1. Second card run (orchestrator,
+# card 1, XEON_FA_AMD=1, -o FLASH_ATTN_EXT -b MTL0): s8g2 1994/1994 PASS, but s8g4 1986/1994,
+# s8g8 1990/1994, s16g8 1986/1994 FAIL, every failure kv=113, nb=1, sinks=0 (mask 0 and 1,
+# softcap 0 and 10): "NaN at index 384..406". kv=512, 1024 and the new 1585 case pass at
+# G=2/4/8. Cause (corrected from the kernel; a CPU emulation of the ROWS=2 merge reproduces the
+# NaN exactly when, and only when, a tail row reads past the K/V backing allocation): with
+# NG = NSG*RPS = 32 (nsg 4, S=8) the ROWS=2 loop starts each simdgroup at
+# (iwg*NSG + sgitg)*RPS + sub (fa.metal:193) with jstride = NWG*NG (fa.metal:105); at G=4
+# jstride=128 and at G=8 256, both > 113, so some simdgroups / whole workgroups get no row. An
+# empty partition keeps m = -FLT_MAX/2 (fa.metal:99) and s = 0 (fa.metal:100) and publishes
+# zero acc; on its own that is harmless (merge fr=exp(m-gm)=0 at fa.metal:303, den term 0; an
+# empty workgroup's M=-FLT_MAX/2 gives ms=exp(M-m)=0 in the reduce, fa_aux.metal:313-319, and
+# S==0 -> 0, no 0/0). The NaN line is fa.metal:257, `va += w[r]*vreg[r][c];`: the past-the-end
+# ROWS tail row r=1 has w[r]=0 (msk[r], fa.metal:249) but is still loaded (deq_v,
+# fa.metal:231) from kp/i11a with i11a=i11=jr past n_kv (i11a clamps only i11<0, fa.metal:208;
+# oob sets i11=jr, fa.metal:203), and 0 * NaN = NaN poisons acc (fa.metal:259). At kv=113 G>=4
+# that read lands past the test's 2*kv kv_view backing (226 rows), so it returns NaN; G=1/G=2
+# stop at row 144/176, inside it. The brief-38 instruction to drop the min-kv condition was the
+# orchestrator's error; the existing wg32 split was never run below ne11 1024. Fixed here: G is
+# gated to ne11 >= 1024. At n_kv >= 1024 and jstride <= 512 the tail read jr <= n_kv-1+512 < 2*n_kv
+# stays inside the kv_view backing (and inside the n_ctx cache, as the shipped wg32 jstride=1024
+# and G=1 jstride=64 paths already do), so no empty partition and no past-allocation read occur
+# (arithmetic below).
+#
+# Empty-partition proof (ne11 >= 1024, G <= 8, both nsg forms, S in {8,16}). NW=64, RPS=NW/S,
+# NG=NSG*RPS, jstride=NWG*NG=G*NSG*(64/S). The start (iwg*NSG+sgitg)*RPS+sub (fa.metal:193)
+# ranges over every integer in [0, NWG*NG), so starts tile [0, jstride) with no gap and the
+# largest start row is jstride-1. A simdgroup is empty iff its start >= n_kv, so no empty
+# simdgroup iff jstride <= n_kv; the last workgroup's first start (NWG-1)*NG < jstride <= n_kv,
+# so no empty workgroup either. Max jstride over the shapes:
+#   nsg 8, S  8: RPS 8, NG 64, jstride = 64*G <= 512   (G=8)
+#   nsg 8, S 16: RPS 4, NG 32, jstride = 32*G <= 256
+#   nsg 4, S  8: RPS 8, NG 32, jstride = 32*G <= 256
+#   nsg 4, S 16: RPS 4, NG 16, jstride = 16*G <= 128
+# The largest is 512 (nsg 8, S 8, G 8), so the largest start row is 511 < 1024 <= ne11: no
+# workgroup or simdgroup is empty at any shape the gate admits.
+#
+# Design. Kernel: no new code. SUBW is the existing SUBWP template parameter (ch = lch + c*SUBW
+# guards, the simd_shuffle_xor tree runs log2(SUBW) steps), NWG the existing NWG parameter (the
+# loop stride is NWG*NG, iwg = tgpig[2]%NWG, the partial write is htmp4[i*NWG + iwg] and
+# ss[rid*(2*NWG) + 2*iwg]). With ROWS=2 the batched loop strides ROWS*NWG*NG rows and masks
+# jr >= n_kv per row (msk[r] = oob || ...). A simdgroup whose start row is already >= n_kv
+# (jstride = G*NSG*(64/S) > n_kv) runs zero iterations and publishes an empty partial
+# (m=-FLT_MAX/2, s=0, zero acc); that alone is harmless, but such a workgroup also reaches the
+# past-the-end ROWS tail row whose 0*NaN (fa.metal:257) poisons the output. The ne11 >= 1024
+# gate keeps jstride <= n_kv for every S in {8,16}, nsg in {4,8}, G <= 8, so no partition is
+# empty and the tail read stays inside the backing (proof above).
+# The 14 twins are the existing template with <..., 64, G, S, 0, 0, 2> -- SUBWP=S, NWG=G,
+# ABLA=0, ROWS=2 -- instantiated for both forms via one macro:
+#   FA_AMD_SHAPE128_1(nsg, sfx, subw) -> host_name "..._" sfx "_rows2_s" #subw          (G=1)
+#   FA_AMD_SHAPE128_M(nsg, nwg, sfx, subw) -> host_name "..._" sfx "_rows2_s" #subw "_g" #nwg
+#   FA_AMD_SHAPE128_G(nsg, nwg, sfx) -> host_name "..._" sfx "_rows2_g" #nwg            (S=8)
+#   FA_AMD_SHAPE128(nsg, sfx) -> subw x nwg in {16} x {1,2,4,8} minus (8,1)
+#   FA_AMD_SHAPE128(8, "w64") and FA_AMD_SHAPE128(4, "w64_lds32").
+# Host (ggml_metal_op_flash_attn_ext, right after the 0125 rows block): parse both envs once;
+# if ROWS was forced to 1, one stderr note and no shape twin; else decide the effective G first
+# (G when ne01 == 1 && !has_sinks && simd width 32/64 && ne11 >= 1024, else 1), then if S!=8 or G!=1 compose the
+# name from fa_amd_name (which already carries the _lds32 suffix the lds32-first path picked)
+# + "_rows2" + optional "_sS" + optional "_gG", ask ggml_metal_fa_amd_pipeline, and on a hit
+# replace the pipeline, set fa_amd_nwg = G when G!=1 (the dispatch, the tmp-buffer binding and
+# the reduce all read fa_amd_nwg below), and print one stderr line. fa_amd_nwg is only
+# overridden when the twin was found, so a missing twin leaves the 0125 behaviour exactly.
+# The tmp buffer is sized for nwg=32 ("const int64_t nwg = 32" in
+# ggml_metal_op_flash_attn_ext_extra_tmp), so G in {2,4,8} fits; the reduce pipeline is built
+# per (dv, nwg) as function constants ("kernel_flash_attn_ext_vec_reduce_dv=%d_nwg=%d", DV and
+# NWG set via ggml_metal_cv_set_int32), so every G in {2,4,8} builds.
+#
+# Register estimate (S=16, ROWS=2, per lane): kreg[2][2]+vreg[2][2] = 8 float4 = 32 VGPRs, acc
+# [NCV=2] = 8, myq[NCK=2] = 8, plus scalars (m, s, pp[2], w[2], pl, mv, ~10) -> ~58 VGPRs
+# against the 256 budget: comfortable. S=4 would have been ~202 VGPRs, but it is dropped for
+# the threadgroup-memory reason above, so only S=16 is instantiated.
+#
+# Numerics. SUBW only changes the order of the Q.K dot-product reduction (the shuffle tree over
+# log2(SUBW) steps instead of 3); NWG adds one split-merge (a second online-softmax frame over
+# G partials, exp(M-m) rescale). Both are reassociations of the same sum, the same class of
+# change 0124's batched rescale already made, and stay inside the FLASH_ATTN_EXT test tolerance
+# (5e-4 NMSE) -- to be confirmed by test-backend-ops FLASH_ATTN_EXT on the card.
+#
+# Measured (orchestrator). Card 1, XEON_FA_AMD=1, Qwen3-4B Q4_K_M, llama-bench -ngl 99 -p 0 -n
+# 128 -r 2 -fa 1 -d D -ub 128, arms rotated over 2 rounds, warmup discarded by llama-bench;
+# engine v0.2.4-0126b-avx1 (pin d81235049 + 138 patches). t/s round1/round2:
+#   d2048: G=1 16.515/16.516, G=2 16.200/16.246, G=4 16.430/16.431.
+#   d4096: G=1 14.999/14.998, G=2 15.285/15.283, G=4 15.367/15.368.
+# Pass 1 (engine v0.2.4-0126-avx1, one round): S=16 G=1 d2048 15.164 vs 16.519, d4096 12.988 vs
+# 14.998 (slower); S16 G8 16.152 / 14.913; S8 G8 16.023 / 14.987. 256-token greedy text of 4B
+# through llama-server (-c 8192 -ub 128 -fa on): G=4 byte-identical to G=1 (sha prefix a3f98f72).
+# S=4 cannot run on this device: sh_acc[NG*SAS] at nsg 4 is 64*33 float4 = 33792 B (+512 B
+# sh_m/sh_s) over the 32768 B threadgroup limit, so the driver refuses the pipeline. S=16 lost
+# (pass 1: 15.164 vs 16.519 at d2048, 12.988 vs 14.998 at d4096). G=4 is above G=1 at d4096
+# (15.367/15.368 vs 14.999/14.998, sd <= 0.005) and below it at d2048 (16.430/16.431 vs
+# 16.515/16.516); G=2 is below G=4 at both depths. Pass 3 (engine v0.2.4-0126c-avx1, same
+# method, rotated): d3072 G=1 15.714/15.715, G=4 15.945/15.955, so the crossover lies between
+# d2048 and d3072. FLASH_ATTN_EXT on 0126c, card 1: 1994/1994 at s8g1, s8g2, s8g4, s8g8, s16g8.
+# kv=113 finding: at G=4/8, s8g4/s8g8/s16g8 failed only kv=113 (past-the-end ROWS tail V read
+# hitting NaN data, multiplied by weight 0); the ne11 >= 1024 gate keeps G out of that domain
+# (proof above). The tail read itself is in the shipped ROWS=2 kernel and is fixed by metal/0127.
+# Off by default.
+#
+# Measured by: orchestrator (above). Default unchanged; a depth-gated G=4 default is a follow-up decision.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index f718bc044..aedff46df 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5791,7 +5791,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                              wg_dk64_min_kv > 0 && ne11 >= wg_dk64_min_kv;
+         const bool wg_dk128 = (ne00 == 128 && ne20 == 128 && wg_dk128_width_ok &&
+                                wg_dk128_min_kv > 0 && ne11 >= wg_dk128_min_kv) || wg_dk64;
+-        const int fa_amd_nwg =
++        int fa_amd_nwg = // 0126: the fa-vec-shape block below may set it to G
+             (wg_wide_head || wg_dk128) && ne01 == 1 && !has_sinks &&
+             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
+             (wg_dk128 || ne11 >= 1024) &&
+@@ -5899,6 +5899,58 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             }
+         }
+ 
++        // 0126: XEON_FA_VEC_SUBW=S (16) and XEON_FA_VEC_NWG=G (2/4/8) append _sS / _gG to the
++        // _rows2 name; either or both, off by default. G runs only where the split path above is
++        // legal; elsewhere the twin is built with G=1. ROWS=1 (XEON_FA_VEC_ROWS=1) ignores them
++        // (one stderr note); a missing twin (any other shape, or a value outside the sets)
++        // silently keeps the 0125 pipeline. S=4 is not instantiated: over the threadgroup limit.
++        static const int fa_vec_subw = []() {
++            const char * s = XEON_ENV("XEON_FA_VEC_SUBW");
++            return s ? atoi(s) : 8;
++        }();
++        static const int fa_vec_nwg = []() {
++            const char * s = XEON_ENV("XEON_FA_VEC_NWG");
++            return s ? atoi(s) : 1;
++        }();
++        // the split needs one query row, no sinks, a 32/64-wide simd and a deep enough cache
++        // (ne11 >= 1024, the tested domain of the wg32 split): below that a G twin leaves some
++        // simdgroup or whole workgroup with no KV row (jstride = G*NSG*(64/S) > n_kv), and that
++        // empty partition is the kv=113 NaN. An unusable G degrades to 1, never a missing twin.
++        const int fa_vec_g = fa_vec_nwg != 1 && ne01 == 1 && !has_sinks &&
++                             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
++                             ne11 >= 1024
++                           ? fa_vec_nwg : 1;
++        if (fa_vec_rows_on == 1) {
++            if ((fa_vec_subw != 8 || fa_vec_nwg != 1) &&
++                ggml_metal_fa_amd_first_time("fa-vec-shape", "rows1")) {
++                fprintf(stderr, "fa-vec-shape: ROWS=1, shape switches ignored\n");
++            }
++        } else if (fa_vec_subw != 8 || fa_vec_g != 1) {
++            char shape_name[160];
++            snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
++            if (fa_vec_subw != 8) {
++                char sfx[16];
++                snprintf(sfx, sizeof(sfx), "_s%d", fa_vec_subw);
++                strncat(shape_name, sfx, sizeof(shape_name) - strlen(shape_name) - 1);
++            }
++            if (fa_vec_g != 1) {
++                char sfx[16];
++                snprintf(sfx, sizeof(sfx), "_g%d", fa_vec_g);
++                strncat(shape_name, sfx, sizeof(shape_name) - strlen(shape_name) - 1);
++            }
++            auto shape = ggml_metal_fa_amd_pipeline(lib, shape_name);
++            if (shape.pipeline) {
++                pipeline = shape;
++                if (fa_vec_g != 1) {
++                    fa_amd_nwg = fa_vec_g; // 0126: the dispatch, tmp binding and reduce read this
++                }
++                if (ggml_metal_fa_amd_first_time("fa-vec-shape", shape_name)) {
++                    fprintf(stderr, "fa-vec-shape: subw %d nwg %d pipeline %s\n",
++                            fa_vec_subw, fa_vec_g, shape_name);
++                }
++            }
++        }
++
+         // 0123: XEON_FA_VEC_ABLATE=N swaps in the _ablN twin (timing-only; output is garbage).
+         // The twin is instantiated for the dk128 f16 wave64 family only; any other shape keeps
+         // the plain pipeline. One stderr line per name, at creation.
+diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
+index 406389868..5119f0be9 100644
+--- a/ggml/src/ggml-metal/kernels/fa.metal
++++ b/ggml/src/ggml-metal/kernels/fa.metal
+@@ -516,6 +516,37 @@ FA_AMD_ROWS128(4, 32, "w64_wg32_lds32")
+ #undef FA_AMD_ROWS128
+ #undef FA_AMD_ROWS128_M
+ 
++// 0126 shape twins: XEON_FA_VEC_SUBW=S / XEON_FA_VEC_NWG=G append _sS / _gG to the _rows2 name,
++// so the host asks for these instead of the plain _rows2 kernel. SUBWP=S and NWG=G are existing
++// template parameters; ROWS is pinned to 2 (the 0125 default). Only S=16 is emitted: S=4 would
++// need sh_acc[NG*SAS] = 64*33 float4 = 33792 B at nsg 4 (plus 512 B sh_m/sh_s), over the 32768 B
++// a threadgroup gets on this card, so the driver refuses the pipeline. Every (S,G) except (8,1)
++// in both wave64 forms (plain w64 nsg 8, w64_lds32 nsg 4); (8,1) is the 0125 _rows2 pipeline and
++// is not emitted. G=1 is spelled without the _g part, matching the host name builder.
++#define FA_AMD_SHAPE128_1(nsg, sfx, subw) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_" sfx "_rows2_s" #subw)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, 1, subw, 0, 0, 2>;
++#define FA_AMD_SHAPE128_M(nsg, nwg, sfx, subw) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_" sfx "_rows2_s" #subw "_g" #nwg)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, nwg, subw, 0, 0, 2>;
++#define FA_AMD_SHAPE128_G(nsg, nwg, sfx) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kf16_vf16_" sfx "_rows2_g" #nwg)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, nwg, 8, 0, 0, 2>;
++#define FA_AMD_SHAPE128(nsg, sfx) \
++    FA_AMD_SHAPE128_1(nsg, sfx, 16) \
++    FA_AMD_SHAPE128_M(nsg,  2, sfx, 16) \
++    FA_AMD_SHAPE128_M(nsg,  4, sfx, 16) \
++    FA_AMD_SHAPE128_M(nsg,  8, sfx, 16) \
++    FA_AMD_SHAPE128_G(nsg,  2, sfx) \
++    FA_AMD_SHAPE128_G(nsg,  4, sfx) \
++    FA_AMD_SHAPE128_G(nsg,  8, sfx)
++FA_AMD_SHAPE128(8, "w64")
++FA_AMD_SHAPE128(4, "w64_lds32")
++#undef FA_AMD_SHAPE128
++#undef FA_AMD_SHAPE128_M
++#undef FA_AMD_SHAPE128_G
++#undef FA_AMD_SHAPE128_1
++
+ // DK=72 (vision towers: qwen3vl_merger and SigLIP are 1152/16). f16 only: 72 is
+ // not a multiple of the 32-element quant block, so quantized K/V cannot occur.
+ // DV4=18 is not a power of two, so the auto subw would break the shuffle reduction;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d8893025e..e4fc71348 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11300,6 +11300,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+ 
++    // 0126: dk128 f16 K/V, one query row, n_kv large enough that G=8 (XEON_FA_VEC_NWG=8) gives
++    // each workgroup several iterations, and n_kv NOT a multiple of 2*G*32 (=512 at G=8; 1585 % 512 != 0),
++    // so the stride-ROWS*NWG*NG tail with the per-row mask is exercised.
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 1585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++
++
+     // mixed quant and Q1_0 test cases
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
