@@ -1,0 +1,58 @@
+# 0134: no FA decode rows/shape twin lookup on q8_0/q4_0 KV (the twins are f16-only)
+#
+# What. ggml-metal-ops.cpp, ggml_metal_op_flash_attn_ext: the 0125 rows block and the
+# 0126/0128 generic shape block now require fa_amd_f16_kv, so a quantized KV cache never
+# asks for a _rows2 / _rows2_sS / _rows2_gG name. The default selection is unchanged
+# (f16 K/V behaves exactly as before) and no "kernel not found" E line is printed.
+#
+# Why. Ticket 17. Engine = pin d81235049 + the series through 0133. A DFlash draft with
+# -ctkd q8_0 -ctvd q8_0 on a wave64 card (dk128, ne01 == 1, no sinks, ne11 >= 3072, so the
+# 0125 default is ROWS=2) printed, once per load
+#   E ggml_metal_library_compile_pipeline_impl: kernel not found in any metal library:
+#     base = 'kernel_flash_attn_ext_vec_amd_dk128_kq8_0_vq8_0_w64_lds32_rows2'
+# (evidence .scratch/xeonllm-0-2/evidence/t17/raw/server-draft.log:20). fa.metal
+# instantiates FA_AMD_ROWS128 / FA_AMD_SHAPE128 only for kf16_vf16 (fa.metal:514-517,
+# 545-546), so the _rows2 twin does not exist for a q8_0/q4_0 K/V pair.
+#
+# Twin lookups that can miss on q8_0/q4_0 KV, and what 0134 does (quotes from
+# ggml/src/ggml-metal/ggml-metal-ops.cpp at the 0133 base):
+#   1. 0125 rows block - the lookup that fails:
+#        "if (fa_vec_rows_on > 1 && !fa_wide_shape) { // 0131: wide shapes use fa-vec-wide"
+#        "snprintf(rows_name, sizeof(rows_name), \"%s_rows%d\", fa_amd_name, fa_vec_rows_on);"
+#      -> gated on fa_amd_f16_kv.
+#   2. 0126/0128 generic shape block (the default fa_vec_g is 4 at ne11 >= 3072):
+#        "} else if (!fa_wide_shape && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131"
+#        "snprintf(shape_name, sizeof(shape_name), \"%s_rows2\", fa_amd_name);"
+#      -> gated on fa_amd_f16_kv.
+#   Checked and already safe, not touched: the 0131 wide block (fa_wide_shape includes
+#   fa_amd_f16_kv), the 0129 G=4-over-wg32 branch (requires fa_amd_f16_kv), and the lds32
+#   twin (FA_AMD_PAIR_W64_LDS instantiates kq8_0_vq8_0 and the q4_0 pairs, fa.metal:594-604).
+#   The 0123 ablate block ("if (fa_vec_abl > 0 && !fa_wide_shape)") is left alone: it is
+#   XEON_FA_VEC_ABLATE-only (timing, output is garbage) and its _ablN twins are dk128 f16
+#   only (fa.metal:487-499).
+#
+# Measured by: orchestrator, 2026-12-01 (presence, not speed): flint with a DFlash draft whose KV is q8_0,
+# engine v0.2.6-rc-avx1, card 1: no "kernel not found" line (before: one for
+# kernel_flash_attn_ext_vec_amd_dk128_kq8_0_vq8_0_w64_lds32_rows2, evidence/t17/raw/server-draft.log).
+# The f16 selection is unchanged by construction (the added term is true for f16 K/V).
+#
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5957,7 +5957,7 @@
+         }();
+         const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
+             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
+-        if (fa_vec_rows_on > 1 && !fa_wide_shape) { // 0131: wide shapes use fa-vec-wide
++        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_f16_kv) { // 0131/0134: dk128 f16 twins only
+             char rows_name[128];
+             snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows_on);
+             auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
+@@ -6024,7 +6024,7 @@
+                     fprintf(stderr, "fa-vec-shape: subw %d nwg 4 pipeline %s\n", fa_vec_subw, g4_name);
+                 }
+             }
+-        } else if (!fa_wide_shape && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131
++        } else if (!fa_wide_shape && fa_amd_f16_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134
+             char shape_name[160];
+             snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
+             if (fa_vec_subw != 8) {
