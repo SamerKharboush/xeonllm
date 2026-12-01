@@ -5,8 +5,10 @@
 import Foundation
 
 enum DflashPolicy {
-    static func autoEligible(isMoE _: Bool, ncmoe _: Int) -> Bool {
-        true
+    /// Auto only drafts on a full-GPU plan. A MoE with host experts (--n-cpu-moe)
+    /// verifies against the union of host experts of its tokens, which reads slower.
+    static func autoEligible(isMoE: Bool, ncmoe: Int) -> Bool {
+        !(isMoE && ncmoe > 0)
     }
 
     static func shouldWarn(fractions: [Double]) -> Bool {

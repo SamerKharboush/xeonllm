@@ -155,6 +155,25 @@ final class VRAMMonitor: ObservableObject {
             + UInt64(info.compressor_page_count)
         return (Double(pages * UInt64(pageSize)) / 1_048_576, total)
     }
+
+    /// Free + inactive memory in MiB, for the engine-launch log line. Free pages are
+    /// unused; inactive pages are reclaimable cache. Both are what a launch can take.
+    nonisolated static func launchMemoryMiB() -> (free: Int, inactive: Int) {
+        var info = vm_statistics64()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return (0, 0) }
+        var pageSize: vm_size_t = 0
+        host_page_size(mach_host_self(), &pageSize)
+        let mib: UInt64 = 1_048_576
+        return (Int(UInt64(info.free_count) * UInt64(pageSize) / mib),
+                Int(UInt64(info.inactive_count) * UInt64(pageSize) / mib))
+    }
 }
 
 /// The device list is fixed unless a GPU is plugged or unplugged, and building it

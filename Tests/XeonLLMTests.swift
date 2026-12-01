@@ -850,8 +850,8 @@ final class ResumableDownloadTests: XCTestCase {
 }
 
 final class DflashPolicyTests: XCTestCase {
-    func testAutoAllowsDenseAndFullGPUModels() {
-        XCTAssertTrue(DflashPolicy.autoEligible(isMoE: true, ncmoe: 1))
+    func testAutoOffForHostExpertsOnForFullGPUAndDense() {
+        XCTAssertFalse(DflashPolicy.autoEligible(isMoE: true, ncmoe: 1))
         XCTAssertTrue(DflashPolicy.autoEligible(isMoE: true, ncmoe: 0))
         XCTAssertTrue(DflashPolicy.autoEligible(isMoE: false, ncmoe: 0))
     }

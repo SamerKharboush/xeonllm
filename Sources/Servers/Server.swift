@@ -2229,6 +2229,10 @@ final class ServerController: ObservableObject {
     private var retryLayerSplit = false
     /// When the engine last came back on its own after dying mid-session.
     private var lastCrashRelaunch: Date?
+    /// When the current engine process was launched, for the exit log's uptime.
+    private var launchDate: Date?
+    /// Whether this launch already retried once after an early (startup) exit.
+    private var retriedEarlyExit = false
     private var currentPort = 8080
     /// The port a running engine answers on, nil while it is not up.
     var runningPort: Int? { state == .running ? currentPort : nil }
@@ -2381,6 +2385,7 @@ final class ServerController: ObservableObject {
         log = ""
         retryWithoutMmproj = false
         retryLayerSplit = false
+        retriedEarlyExit = false
         promptSpeed = nil
         genSpeed = nil
         genHistory = []
@@ -2667,6 +2672,23 @@ final class ServerController: ObservableObject {
         """
     }
 
+    /// Whether to relaunch once after the engine died before it ever served. Only a
+    /// still-starting engine that has not retried yet qualifies; every other case keeps
+    /// its existing handling. A user stop never reaches here: stop() replaces `process`,
+    /// so the terminationHandler's `self.process === proc` guard returns first.
+    nonisolated static func shouldRetryEarlyExit(state: State, reason: Process.TerminationReason,
+                                                 status: Int32, alreadyRetried: Bool) -> Bool {
+        guard state == .starting, !alreadyRetried else { return false }
+        switch reason {
+        case .exit:
+            return status == 0   // the silent exit of ticket 21; nonzero goes to existing handling
+        case .uncaughtSignal:
+            return status != 15 && status != 9   // SIGTERM/SIGKILL are stops, not crashes
+        @unknown default:
+            return false
+        }
+    }
+
     private func launch(_ settings: ServerSettings) {
         guard state == .starting else { return }   // user hit Stop meanwhile
         ChatStore.serverAgentMissing = false
@@ -2717,6 +2739,9 @@ final class ServerController: ObservableObject {
                 // A process we already replaced (stop → start) must not touch
                 // the new engine's state, health watch or PID lockfile.
                 guard self.process === proc else { return }
+                let uptime = self.launchDate.map { Int(Date().timeIntervalSince($0)) } ?? 0
+                let reason: String = proc.terminationReason == .uncaughtSignal ? "signal" : "exit"
+                self.note("engine exited: reason \(reason), status \(proc.terminationStatus), uptime \(uptime) s, state \(self.state)")
                 self.healthTask?.cancel()
                 self.stopDiscovery()
                 EngineLock.remove(pid: proc.processIdentifier)
@@ -2726,6 +2751,18 @@ final class ServerController: ObservableObject {
                 }
                 if case .failed = self.state { return }
                 let wasServing = self.state == .running
+                // The engine died before it ever served (still .starting): retry the
+                // same launch once, so a silent early exit is diagnosable and survives.
+                if Self.shouldRetryEarlyExit(state: self.state, reason: proc.terminationReason,
+                                             status: proc.terminationStatus,
+                                             alreadyRetried: self.retriedEarlyExit) {
+                    self.retriedEarlyExit = true
+                    EngineLock.remove(pid: proc.processIdentifier)
+                    self.note("engine exited during startup; retrying once")
+                    self.state = .starting
+                    self.launch(settings)
+                    return
+                }
                 if proc.terminationStatus == 0 || proc.terminationStatus == 15 {
                     self.state = .stopped
                 } else {
@@ -2782,6 +2819,9 @@ final class ServerController: ObservableObject {
             consume("[XeonLLM] memory plan: \(AutoMemoryText.summary(plan, runtime: nil)) | \(AutoMemoryText.reason(plan))\n")
         }
         do {
+            launchDate = Date()
+            let mem = VRAMMonitor.launchMemoryMiB()
+            note("engine launch: free \(mem.free) MiB, inactive \(mem.inactive) MiB")
             try p.run()
             process = p
             EngineLock.add(pid: p.processIdentifier)
@@ -3041,6 +3081,7 @@ final class ServerController: ObservableObject {
                     if warmup { await ServerSettings.sendRepeatableWarmup(port: port) }
                     await MainActor.run {
                         self?.state = .running
+                        self?.retriedEarlyExit = false
                         self?.startedAt = Date()
                         if let settings = self?.launchedSettings { self?.confirmAutoRuntime(settings) }
                         self?.startDiscoveryIfNeeded(port: port)

@@ -29,7 +29,7 @@ struct DflashControl: View {
     private var detailRow: some View {
         XeonDropdown(selection: $mode, options: [
             .init(value: .off, title: AppInfo.branded("Off"), systemImage: "bolt.slash"),
-            .init(value: .auto, title: "Auto", subtitle: AppInfo.branded("Respects the VRAM reserve"), systemImage: "wand.and.stars"),
+            .init(value: .auto, title: "Auto", subtitle: AppInfo.branded("Full-GPU models, within the VRAM reserve"), systemImage: "wand.and.stars"),
             .init(value: .forced, title: AppInfo.branded("Forced"), subtitle: AppInfo.branded("Ignores the safety reserve"), systemImage: "bolt.fill")
         ], width: 220, listWidth: 300)
         .onAppear { mode = ServerSettings.dflashMode(forModel: modelPath) }
@@ -54,7 +54,7 @@ struct DflashControl: View {
         }
         .onAppear { mode = ServerSettings.dflashMode(forModel: modelPath) }
         .onChange(of: mode) { _, value in ServerSettings.setDflashMode(value, forModel: modelPath) }
-        .help(AppInfo.branded("Auto uses DFlash when a compatible draft is installed and the memory planner leaves enough headroom. Forced ignores the safety reserve and warns if VRAM exceeds 95%."))
+        .help(AppInfo.branded("Auto uses DFlash when a compatible draft is installed, the model runs fully on the GPU (no experts on the host), and the memory planner leaves enough headroom. Forced ignores the safety reserve and warns if VRAM exceeds 95%."))
     }
 
     private var inlineRow: some View {
@@ -87,6 +87,6 @@ struct DflashControl: View {
         .onChange(of: active) { _, on in
             withAnimation(on ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default) { glow = on }
         }
-        .help(AppInfo.branded("Auto uses DFlash when a compatible draft is installed and the memory planner leaves enough headroom. Forced ignores the safety reserve and warns if VRAM exceeds 95%."))
+        .help(AppInfo.branded("Auto uses DFlash when a compatible draft is installed, the model runs fully on the GPU (no experts on the host), and the memory planner leaves enough headroom. Forced ignores the safety reserve and warns if VRAM exceeds 95%."))
     }
 }

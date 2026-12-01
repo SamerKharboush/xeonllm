@@ -859,7 +859,7 @@ private struct FileRow: View {
     private func dflashPill(_ draft: SearchStore.DraftInfo) -> some View {
         AssetDownloadButton(
             icon: "bolt.circle", label: "DFlash",
-            help: AppInfo.branded("Download the DFlash draft for speculative decoding (experimental). For now it speeds up generation on MoE models with CPU-offloaded experts; on full-GPU dense models it can be slower."),
+            help: AppInfo.branded("Download the DFlash draft for speculative decoding (experimental). Auto engages it only on full-GPU models; a MoE with experts on the host (--n-cpu-moe) leaves it off because verification reads slower."),
             downloaded: models.isDownloaded(fileName: draftName),
             item: models.downloadItem(fileName: draftName), busy: false, disabledReason: nil) {
             models.downloadDflashDraft(repo: draft.repo, file: draft.file, modelStem: stem)
