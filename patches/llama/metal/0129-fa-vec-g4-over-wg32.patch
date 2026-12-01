@@ -1,0 +1,206 @@
+# 0129: the 0128 G=4 decode split takes precedence over the head-128 wg32 split on wave64
+#
+# What. One host-side selection change in ggml-metal-ops.cpp (plus one test case); the .metal
+# kernels are unchanged. On a wave64 device (simd width 64), when the 0128 G=4 default would
+# apply (XEON_FA_VEC_NWG unset, no XEON_FA_VEC_ABLATE, ne11 >= 3072, ne01 == 1, !has_sinks,
+# ne00 == ne20 == 128, f16 K/V) and the head-128 wg32 form is chosen only by the dk128
+# threshold (an explicit XEON_FA_WG_DK128_MIN_KV still wins), the host looks up the dk128
+# _rows2_g4 twin that exists and, only if it is found, switches to it and sets fa_amd_nwg = 4.
+# In every other case the 0.2.5 behaviour is preserved exactly: the wg32 pipeline above the
+# threshold, fa_amd_nwg = 32. The wide-head (256/512/576/320) and dk64 wg32 paths are
+# unchanged. XEON_FA_VEC_ROWS=1 keeps wg32 (the shape block is skipped). XEON_FA_VEC_NWG=1
+# restores the 0.2.5 behaviour exactly (wg32 above the threshold); an explicit
+# XEON_FA_VEC_NWG=2/4/8 behaves as 0.2.5 (the G twin only where no wg32 form was chosen). The
+# shape block also stops asking for a _gG (or _sS) twin when a wg form was chosen
+# (fa_amd_nwg > 1): the FA_AMD_SHAPE128_* macros only instantiate the plain dk128 f16 names, so
+# that lookup printed one "kernel not found" E line per server and then fell back to the wg32
+# _rows2 pipeline.
+#
+# Why. Ticket 07. Engine = pin d81235049 + 140 patches (through metal/0128), shipped as XeonLLM
+# 0.2.5. Today, once ne11 reaches the head-shape wg32 threshold (e.g. 3584 for 16 heads / 8 KV
+# heads, Qwen3-0.6B), the host picks the _wg32 form; the 0128 shape block then asks for
+# "<...>_wg32_lds32_rows2_g4", which is not instantiated: one "kernel not found" E line per
+# server, then the _wg32_..._rows2 pipeline runs (correct, 0.2.4 behaviour). Seen in the 0.2.5
+# stress set for LFM3, Nemotron (dk256/dk512), the 35B and Bonsai. Measured (orchestrator,
+# shipped 0.2.5 engine, card 1, XEON_FA_AMD=1, Qwen3-0.6B Q8_0, llama-bench -ngl 99 -p 0 -n 128
+# -r 2 -fa 1 -d 4096 -ub 128, 2 rounds with the arm order reversed, warmup discarded, t/s
+# r1/r2): default (wg32 rows2) 40.239/40.244; XEON_FA_WG_DK128_MIN_KV=0 (wg32 closed -> 0128
+# G=4, prints the _rows2_g4 line) 48.823/48.835; XEON_FA_WG_DK128_MIN_KV=0 XEON_FA_VEC_NWG=1
+# (plain rows2) 39.059/39.055. Evidence
+# .scratch/xeonllm-0-2/evidence/t07/fa-wg-vs-g4/gpu.log. Depths above 4096 cannot be measured
+# on this machine (deep-prefill limit).
+#
+# Design. The 0126/0128 env parses (XEON_FA_VEC_NWG, XEON_FA_VEC_ABLATE) and the
+# fa_vec_nwg_deep = 3072 constant are hoisted above the head-128 wg32 decision; the parses are
+# byte-identical, only their position moves. The 0.2.5 fa_amd_nwg ternary is left untouched
+# (? 32 : 1), so the wg32 pipeline and fa_amd_name are built exactly as 0.2.5. A new
+# fa_vec_g4_over_wg32 bool is the 0128 default condition (fa_vec_nwg < 0, fa_vec_rows_abl == 0,
+# wg_dk128_env < 0, simd width 64, ne11 >= 3072, ne01 == 1, !has_sinks, ne00 == ne20 == 128,
+# f16 K/V, wg_dk128) so an explicit XEON_FA_WG_DK128_MIN_KV still wins. A new lds32_taken bool
+# is set where the lds32 swap takes the twin. In the shape block, a new branch ahead of the
+# generic one runs only when fa_vec_g4_over_wg32 && fa_amd_nwg == 32 (the wg32 form came from
+# the dk128 threshold); it looks up "<fa_amd_pipeline>[_lds32]_rows2_g4". That is exactly the
+# name the non-wg path would compose: fa_amd_pipeline is the plain dk128 name, the lds32 suffix
+# is the one the swap above appended (in front of _rows2_g4, as the FA_AMD_SHAPE128(8, "w64") /
+# FA_AMD_SHAPE128(4, "w64_lds32") macros instantiate it), and fa_amd_nsg already equals the
+# twin's nsg (8 plain, 4 lds32, after the wave64 /2 and the swap halving). On a hit the branch
+# sets pipeline and fa_amd_nwg = 4 and prints the fa-vec-shape line; on a miss it does nothing,
+# so the wg32 pipeline and fa_amd_nwg = 32 stay untouched. The only fa_amd_nwg readers below
+# the shape block are the dispatch grid (ne03*fa_amd_nwg), the tmp-vs-dst buffer pick, and the
+# reduce (nwg), and all of them run after the branch, so none sees 32 when G=4 is chosen. The
+# generic shape branch regains its 0.2.5 "fa_amd_nwg == 1 &&" guard, so a wg form
+# (fa_amd_nwg > 1) skips the _gG/_sS lookup silently (no "kernel not found" E line); it is
+# unchanged for every other shape.
+#
+# Numerics. G=4 and wg32 are both split-and-merge with vec_reduce over the same online softmax;
+# they differ only in the partition count (4 vs 32), so the summation order differs. That is the
+# same class of reassociation metal/0126/0128 already made and stays inside the FLASH_ATTN_EXT
+# tolerance (5e-4 NMSE); texts may differ on near ties. No kernel code changes.
+#
+# Measured by: orchestrator. Engine v0.2.5-0129-avx1 (pin d81235049 + 141 patches, AVX1), card 1,
+# XEON_FA_AMD=1, Qwen3-0.6B Q8_0 (16 heads / 8 KV heads, wg32 threshold 3584), llama-bench -ngl 99
+# -p 0 -n 128 -r 2 -fa 1 -d 4096 -ub 128, 2 rounds with the arm order reversed, warmup discarded;
+# t/s r1/r2: default (prints the _lds32_rows2_g4 line) 48.742/48.851 vs XEON_FA_VEC_NWG=1 (the
+# 0.2.5 wg32 path, no g4 line) 40.256/40.272. Before the patch, on the shipped 0.2.5 engine:
+# wg32 40.239/40.244, wg32 closed (XEON_FA_WG_DK128_MIN_KV=0, G=4) 48.823/48.835, plain rows2
+# 39.059/39.055. XEON_FA_VEC_ROWS=1: no _g4 line, no "kernel not found" line. FLASH_ATTN_EXT
+# 1995/1995 on card 1. Depths above 4096 were not measured (deep-prefill limit on this machine).
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 307e9a3..fc40f75 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5765,6 +5765,26 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             fa_amd_nsg = nsg_env;
+         }
+ 
++        // 0129: hoisted from the fa-vec-shape block below so the head-128 wg32 decision can
++        // read them; the parses are unchanged (cached, one read per process).
++        static const int fa_vec_nwg = []() -> int {
++            const char * s = XEON_ENV("XEON_FA_VEC_NWG");
++            if (s == nullptr) return -1;
++            if (s[0] == '1' && s[1] == '\0') return 1;
++            if (s[0] == '2' && s[1] == '\0') return 2;
++            if (s[0] == '4' && s[1] == '\0') return 4;
++            if (s[0] == '8' && s[1] == '\0') return 8;
++            return -1;
++        }();
++        static const int fa_vec_rows_abl = []() {
++            const char * s = XEON_ENV("XEON_FA_VEC_ABLATE");
++            return s ? atoi(s) : 0;
++        }();
++        // 0128: the G=4 default starts at this KV depth; 3072 is the measured crossover
++        // (metal/0126: G=4 loses at d2048, 16.430 vs 16.515 t/s, and wins at d3072, 15.945 vs
++        // 15.714, and d4096, 15.367 vs 14.999).
++        static const int fa_vec_nwg_deep = 3072;
++
+         // one threadgroup per query head leaves most of the GPU idle on models with
+         // few heads; split the cache across 32 and let upstream's reduce merge them
+         // Head 128 needs a deeper cache than the wide heads before the 32-way reduce pays
+@@ -5849,6 +5869,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         const bool lds32_first = props_dev->simd_width == 64 && !lds32_plain_first &&
+                                  props_dev->max_theadgroup_memory_size <= 32768;
+         auto pipeline = lds32_first ? ggml_metal_pipeline_with_params{} : ggml_metal_fa_amd_pipeline(lib, fa_amd_name);
++        bool lds32_taken = false;
+         if ((!pipeline.pipeline || lds32_force) && props_dev->simd_width == 64) {
+             snprintf(lds_pipeline, sizeof(lds_pipeline), "%s_lds32", fa_amd_name);
+             auto lds = ggml_metal_fa_amd_pipeline(lib, lds_pipeline);
+@@ -5859,6 +5880,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                 pipeline = lds;
+                 fa_amd_name = lds_pipeline;
+                 fa_amd_nsg /= 2;
++                lds32_taken = true;
+             }
+         }
+         // no twin for this kernel: ask for the plain one after all
+@@ -5881,10 +5903,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             if (s[0] == '4' && s[1] == '\0') return 4;
+             return -1;
+         }();
+-        static const int fa_vec_rows_abl = []() {
+-            const char * s = XEON_ENV("XEON_FA_VEC_ABLATE");
+-            return s ? atoi(s) : 0;
+-        }();
+         const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
+             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
+         if (fa_vec_rows_on > 1) {
+@@ -5909,23 +5927,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         // elsewhere the twin is built with G=1. ROWS=1 (XEON_FA_VEC_ROWS=1) ignores the shape
+         // switches (one stderr note, explicit settings only); a missing twin (any other shape)
+         // silently keeps the 0125 pipeline. S=4 is not instantiated: over the threadgroup limit.
++        // 0129: the G=4-over-wg32 case is handled first, off the plain name (see below); the
++        // generic branch here is for every other shape and is unchanged from 0128.
+         static const int fa_vec_subw = []() {
+             const char * s = XEON_ENV("XEON_FA_VEC_SUBW");
+             return s ? atoi(s) : 8;
+         }();
+-        static const int fa_vec_nwg = []() -> int {
+-            const char * s = XEON_ENV("XEON_FA_VEC_NWG");
+-            if (s == nullptr) return -1;
+-            if (s[0] == '1' && s[1] == '\0') return 1;
+-            if (s[0] == '2' && s[1] == '\0') return 2;
+-            if (s[0] == '4' && s[1] == '\0') return 4;
+-            if (s[0] == '8' && s[1] == '\0') return 8;
+-            return -1;
+-        }();
+-        // 0128: the G=4 default starts at this KV depth; 3072 is the measured crossover
+-        // (metal/0126: G=4 loses at d2048, 16.430 vs 16.515 t/s, and wins at d3072, 15.945 vs
+-        // 15.714, and d4096, 15.367 vs 14.999).
+-        static const int fa_vec_nwg_deep = 3072;
+         const int fa_vec_nwg_on = fa_vec_nwg > 0 ? fa_vec_nwg
+             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 || ne11 < fa_vec_nwg_deep ? 1 : 4);
+         // the split needs one query row, no sinks, a 32/64-wide simd and a deep enough cache
+@@ -5936,12 +5943,36 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                              (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
+                              ne11 >= 1024
+                            ? fa_vec_nwg_on : 1;
++        // 0129: the 0128 G=4 default beats the head-128 wg32 split only when the default would
++        // pick G=4 (XEON_FA_VEC_NWG unset, no XEON_FA_VEC_ABLATE, ne11 >= 3072, one query row,
++        // no sinks, dk128 f16) and the wg32 form is chosen only by the dk128 threshold (an
++        // explicit XEON_FA_WG_DK128_MIN_KV still wins). Every other case keeps the 0.2.5 wg32
++        // pipeline (fa_amd_nwg stays 32).
++        const bool fa_vec_g4_over_wg32 =
++            fa_vec_nwg < 0 && fa_vec_rows_abl == 0 && wg_dk128_env < 0 &&
++            props_dev->simd_width == 64 && ne11 >= fa_vec_nwg_deep &&
++            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_f16_kv && wg_dk128;
+         if (fa_vec_rows_on == 1) {
+             if ((fa_vec_subw != 8 || fa_vec_nwg > 1) &&
+                 ggml_metal_fa_amd_first_time("fa-vec-shape", "rows1")) {
+                 fprintf(stderr, "fa-vec-shape: ROWS=1, shape switches ignored\n");
+             }
+-        } else if (fa_vec_subw != 8 || fa_vec_g != 1) {
++        } else if (fa_vec_g4_over_wg32 && fa_amd_nwg == 32) {
++            // 0129: the wg32 twin of this name has no _rows2_g4 form; the G=4 shape twin hangs
++            // off the plain (non-wg) name, with the lds32 suffix in front of _rows2_g4 when the
++            // swap above was taken. Look it up; a missing twin keeps the wg32 pipeline untouched.
++            char g4_name[160];
++            snprintf(g4_name, sizeof(g4_name), "%s%s_rows2_g4",
++                     fa_amd_pipeline, lds32_taken ? "_lds32" : "");
++            auto shape = ggml_metal_fa_amd_pipeline(lib, g4_name);
++            if (shape.pipeline) {
++                pipeline = shape;
++                fa_amd_nwg = 4; // 0129: the dispatch, tmp binding and reduce read this
++                if (ggml_metal_fa_amd_first_time("fa-vec-shape", g4_name)) {
++                    fprintf(stderr, "fa-vec-shape: subw %d nwg 4 pipeline %s\n", fa_vec_subw, g4_name);
++                }
++            }
++        } else if (fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) {
+             char shape_name[160];
+             snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
+             if (fa_vec_subw != 8) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 44848ab..4c65657 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12167,6 +12167,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     }
+ 
++    // 0129: dk128 f16 K/V, one query row, 16 heads / 8 KV heads (the wg32 table's {16,8} shape,
++    // threshold 3584), n_kv above it and NOT a multiple of 2*4*32 (=256), so the 0129 G=4
++    // precedence over the head-128 wg32 split runs with a stride-ROWS*NWG*NG tail.
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
