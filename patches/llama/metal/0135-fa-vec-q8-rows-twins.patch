@@ -1,0 +1,142 @@
+# 0135: FA decode four-way (G=4) twin for q8_0 K/V at dk128, ne11 >= 3072 only
+#
+# What. fa.metal: instantiate the 0129 _rows2_g4 dk128 twin and the 0125 _rows2 twins for
+# K=V=q8_0, reusing the kernel body unchanged (it is generic over deq_k). Six new kernel
+# functions: _rows2 for w64, w64_lds32, w64_wg32, w64_wg32_lds32; _rows2_g4 for w64,
+# w64_lds32. No rows4, no _s16, no g2/g8, no q4/other types, no dk256/512.
+# ggml-metal-ops.cpp: a new fa_amd_rows_kv = fa_amd_f16_kv || (K and V Q8_0 && ne00 == ne20 ==
+# 128 && ne11 >= fa_vec_nwg_deep && fa_vec_nwg != 1) replaces fa_amd_f16_kv in the 0125 rows
+# block, the 0126/0128 generic shape block and the 0129 G=4-over-wg32 condition. The q8_0 term
+# is gated on the same fa_vec_nwg_deep (3072) threshold the 0128/0129 four-way split uses and on
+# the XEON_FA_VEC_NWG=1 opt-out, so a q8_0 decode takes the four-way (G=4) twin only at
+# ne11 >= 3072 and otherwise keeps the 0.2.6 plain pipeline (no _rows2 lookup). The 0131 wide
+# block keeps fa_amd_f16_kv (f16 only). The f16 default selection is byte-identical to today.
+# tests/test-backend-ops.cpp: four one-query-row q8_0 dk128 cases, GQA {16/8} and {32/8}, n_kv
+# 1024 and the 3585 tail.
+#
+# Why. Ticket 20. Decode attention at d2048 still costs ~9 ms/token and ticket 07's ablation put
+# ~4.2 ms of that on K/V loads. A q8_0 KV row is 136 B at dk128 (4 blocks x 34 B) against 256 B
+# for f16, about half the load bytes, and doubles the context that fits a 6 GB card. The shape
+# twins (0125 rows2, 0128/0129 G=4) were f16-only (0134 gated every twin lookup on fa_amd_f16_kv).
+# The q8_0 four-way (G=4) twin at depth helps; the q8_0 plain rows2 twin below 3072 read lower at
+# d2048 on 4B, so the q8_0 term is held to the four-way threshold.
+#
+# Design. The rows-of-2 loop (fa.metal:192-266) is generic in deq_k/deq_v; NCK/NCV scale with DK,
+# so the q8_0 pair (NKK=NKV=8) has the same register cost as f16 at SUBW 8. The new
+# FA_AMD_ROWS128_Q8 / FA_AMD_SHAPE128_Q8_G macros sit next to FA_AMD_SHAPE128 and emit only
+# ROWS=2 and G=4, in the wave64 forms the host can build (the D700's 32 KB threadgroup memory
+# takes the _lds32 names). Host: fa_amd_rows_kv is defined after the 0126/0128 env parse so it
+# can read fa_vec_nwg and fa_vec_nwg_deep; the three readers (0125 rows, 0126/0128 shape, 0129
+# g4-over-wg32) use it, the 0131 wide block does not. At ne11 >= 3072 the 0125 rows block still
+# builds <fa_amd_name>_rows2 (fa_amd_name is the wg32 name when fa_amd_nwg > 1, the plain name
+# otherwise), so every _rows2 name the host can build stays instantiated and no "kernel not
+# found" line returns; the 0129/0128 G=4 branch then overrides it. Every downstream reader of
+# fa_amd_nwg / the tmp buffer / the reduce runs after these blocks (the dispatch grid
+# ne03*fa_amd_nwg at ggml-metal-ops.cpp:6099, the tmp-vs-dst buffer pick at :6096, the reduce at
+# :6106), so none sees a stale nwg when a q8_0 G=4 twin is chosen.
+#
+# Numerics. The q8_0 rows2 path uses the same batched online-softmax order as the f16 rows2 path;
+# it differs from the plain pipeline only in the summation order, the same reassociation
+# 0124/0125/0129 already made, inside the FLASH_ATTN_EXT tolerance (5e-4 NMSE). Texts may differ
+# on near ties.
+#
+# Measured by: orchestrator, 2026-12-01 (evidence .scratch/xeonllm-0-2/evidence/t20/gpu.log).
+# Card 1, XEON_FA_AMD=1, llama-bench -ngl 99 -fa 1 -ub 128 -r 2, 2 rounds reversed, t/s r1/r2.
+# q8_0 KV decode, NEW (0135) vs SHIP (0.2.6):
+#   Qwen3-4B d2048 14.234/14.232 vs 14.272/14.273; d4096 12.880/12.893 vs 12.616/12.616
+#   Qwen3-8B d2048 12.370/12.358 vs 12.381/12.379; d4096 11.540/11.534 vs 11.389/11.378
+# f16 (NEW): 4B 16.485/16.480 d2048, 15.350/15.359 d4096; 8B 14.425/14.456, 13.503/13.502.
+# Prefill -p 512 d0/d2048 unchanged by 0135 (FA vec not on that path). FLASH_ATTN_EXT 1999/1999.
+# Decision: q8_0 KV stays opt-in (f16 decodes faster at both depths on both models); 0135 makes
+# q8_0 take the four-way twin at >= 3072 only.
+
+diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
+--- a/ggml/src/ggml-metal/kernels/fa.metal
++++ b/ggml/src/ggml-metal/kernels/fa.metal
+@@ -549,6 +549,29 @@
+ #undef FA_AMD_SHAPE128_G
+ #undef FA_AMD_SHAPE128_1
+ 
++// 0135 q8_0 KV decode twins: the 0125 _rows2 and 0129 _rows2_g4 shapes for dk128 q8_0 K/V,
++// the same names the host builds on the q8_0 path (fa_amd_rows_kv). The kernel body is generic
++// over deq_k, so the q8_0 pair reuses it unchanged; dequantize_q8_0_t4_h2 keeps its 2-byte
++// reads. Only ROWS=2 and G=4 are emitted (no rows4, no _s16, no g2/g8), in the four wave64
++// forms the dispatch can build for _rows2 and the two plain/ld32 forms for _rows2_g4.
++#define FA_AMD_ROWS128_Q8_M(nsg, nwg, sfx, rows) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kq8_0_vq8_0_" sfx "_rows" #rows)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2, 64, nwg, 8, 0, 0, rows>;
++#define FA_AMD_ROWS128_Q8(nsg, nwg, sfx) \
++    FA_AMD_ROWS128_Q8_M(nsg, nwg, sfx, 2)
++FA_AMD_ROWS128_Q8(8,  1, "w64")
++FA_AMD_ROWS128_Q8(4,  1, "w64_lds32")
++FA_AMD_ROWS128_Q8(8, 32, "w64_wg32")
++FA_AMD_ROWS128_Q8(4, 32, "w64_wg32_lds32")
++#undef FA_AMD_ROWS128_Q8
++#undef FA_AMD_ROWS128_Q8_M
++#define FA_AMD_SHAPE128_Q8_G(nsg, nwg, sfx) \
++    template [[host_name("kernel_flash_attn_ext_vec_amd_dk128_kq8_0_vq8_0_" sfx "_rows2_g" #nwg)]] kernel flash_attn_ext_vec_amd_t \
++        kernel_flash_attn_ext_vec_amd<128, nsg, block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2, 64, nwg, 8, 0, 0, 2>;
++FA_AMD_SHAPE128_Q8_G(8, 4, "w64")
++FA_AMD_SHAPE128_Q8_G(4, 4, "w64_lds32")
++#undef FA_AMD_SHAPE128_Q8_G
++
+ // 0131 wide-head twins: XEON_FA_WIDE_NWG=G / XEON_FA_WIDE_ROWS=1 append _gG / _rows2 /
+ // _rows2_gG to the dk256/dk512 f16 w64 name, so the host asks for these instead of the wg32
+ // form (the dk128 rows/shape twins above are dk128-only). NWG and ROWS are the existing
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5957,7 +5957,17 @@
+         }();
+         const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
+             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
+-        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_f16_kv) { // 0131/0134: dk128 f16 twins only
++        // 0135: the 0125 rows and 0129 shape twins exist for f16 K/V (fa_amd_f16_kv) and for
++        // q8_0 K/V at dk128, but the q8_0 term applies only where the 0128/0129 four-way (G=4)
++        // split is taken: ne11 at or above the same fa_vec_nwg_deep threshold, and not the
++        // XEON_FA_VEC_NWG=1 opt-out (which restores the plain q8_0 path). Below the threshold a
++        // q8_0 decode keeps the 0.2.6 plain pipeline (no _rows2 lookup). The 0131 wide block
++        // stays f16-only (fa_amd_f16_kv).
++        const bool fa_amd_rows_kv =
++            fa_amd_f16_kv ||
++            (op->src[1]->type == GGML_TYPE_Q8_0 && op->src[2]->type == GGML_TYPE_Q8_0 &&
++             ne00 == 128 && ne20 == 128 && ne11 >= fa_vec_nwg_deep && fa_vec_nwg != 1);
++        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_rows_kv) { // 0131/0134/0135: dk128 f16+q8_0 twins
+             char rows_name[128];
+             snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows_on);
+             auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
+@@ -6003,7 +6013,7 @@
+         const bool fa_vec_g4_over_wg32 =
+             fa_vec_nwg < 0 && fa_vec_rows_abl == 0 && wg_dk128_env < 0 &&
+             props_dev->simd_width == 64 && ne11 >= fa_vec_nwg_deep &&
+-            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_f16_kv && wg_dk128;
++            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_rows_kv && wg_dk128;
+         if (fa_vec_rows_on == 1) {
+             if ((fa_vec_subw != 8 || fa_vec_nwg > 1) &&
+                 ggml_metal_fa_amd_first_time("fa-vec-shape", "rows1")) {
+@@ -6024,7 +6034,7 @@
+                     fprintf(stderr, "fa-vec-shape: subw %d nwg 4 pipeline %s\n", fa_vec_subw, g4_name);
+                 }
+             }
+-        } else if (!fa_wide_shape && fa_amd_f16_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134
++        } else if (!fa_wide_shape && fa_amd_rows_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134/0135
+             char shape_name[160];
+             snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
+             if (fa_vec_subw != 8) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12172,6 +12172,13 @@
+     // precedence over the head-128 wg32 split runs with a stride-ROWS*NWG*NG tail.
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+ 
++    // 0135: dk128 q8_0 K/V, one query row, GQA {16/8} and {32/8}, n_kv 1024 and the 3585 tail
++    // (not a multiple of 2*4*32 = 256), so the q8_0 rows2 / _rows2_g4 twins run with a tail.
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {2, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {2, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 32, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 32, {4, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
