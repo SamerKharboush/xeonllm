@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.2.5] - 2026-12-01
+
+A deep-decode release for the 64-lane FirePro D700 (wave64) cards: at a KV length of 3072 or more the flash-attention decode kernel splits the KV cache four ways across workgroups and merges the partial results, and the shape switches behind the sweep are added. The llama.cpp series is 140 patches on the pin `d81235049`; the new ones are `metal/0126`-`0128`.
+
+### Changed
+
+- **Decode on a wave64 card at a KV length of 3072 or more, default against the 0.2.4 path (`XEON_FA_VEC_NWG=1`) on the shipped 0.2.5 engine:** Qwen3-4B Q4_K_M 15.362-15.367 against 14.983-14.990 t/s at context depth 4096, card 1, `XEON_FA_AMD=1`, `llama-bench -ngl 99 -p 0 -n 128 -r 3 -fa 1 -d 4096 -ub 128`, 3 alternating rounds, warmup discarded (method in the release notes). Below 3072 nothing changes; at depth 2048 the shipped default does not select the split (0 pipeline lines).
+- **Four-way KV split for deep flash-attention decode is on by default** on a wave64 card (opt-out `XEON_FA_VEC_NWG=1`; environment switches on the same engine, not separate builds). Dev build, engine `v0.2.4-0128-avx1` (pin `d81235049` + 140 patches), card 1, `XEON_FA_AMD=1`, `llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128`, 2 rotated rounds, warmup discarded. Qwen3-4B Q4_K_M, `XEON_FA_VEC_NWG=1` against the default: d2048 16.514/16.511 against 16.501/16.509 t/s, d3072 15.706/15.708 against 15.948/15.952, d4096 14.991/14.991 against 15.367/15.363; Qwen3-8B Q4_K_M d4096 13.224/13.227 against 13.496/13.496. At d2048 the same kernel runs on both arms; depths above 4096 were not measured (method in the release notes).
+- **The other decode defaults are unchanged since 0.2.4** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack, FA two-rows); R2 confirms each still takes effect.
+
+### Added
+
+- **`XEON_FA_VEC_SUBW=16` and `XEON_FA_VEC_NWG=2/4/8`** (`metal/0126`), off-by-default shape switches for the same flash-attention vec_amd decode kernel and for diagnosis; `XEON_FA_VEC_SUBW=16` was slower at every depth, and `XEON_FA_VEC_NWG=2` was slower than `XEON_FA_VEC_NWG=4`.
+
+### Fixed
+
+- **A past-the-end row in the two-rows decode loop read V from one row past the end of the KV range** (`metal/0127`): its weight was zero, but a NaN in that memory would have poisoned the sum (0 x NaN = NaN); the read now goes to row 0. Found by the FLASH_ATTN_EXT test at kv=113 during the `metal/0126` sweep. Cost at the edge of run noise (0.006-0.008 t/s, sd <= 0.007): dev build, engine `v0.2.4-0127b-avx1` (pin `d81235049` + 139 patches), card 1, `XEON_FA_AMD=1`, Qwen3-4B Q4_K_M, `llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d D -ub 128`, 2 rotated rounds, warmup discarded, control `v0.2.4-0126c-avx1`: d2048 16.511/16.512 against 16.517/16.518 t/s, d4096 14.990/14.989 against 14.997/14.998; 256-token greedy texts byte-identical (method in the release notes).
+
+### Known issues
+
+- F3 does not help on a tensor split (the numbers are in 0.2.4's notes). The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. The `MCPStdioTransportTests` race remains.
+
 ## [0.2.4] - 2026-11-30
 
 A decode-speed release for the 64-lane FirePro D700 (wave64) cards: the flash-attention decode kernel reads two KV-cache rows per lane per step by default, and a per-piece ablation switch is added for the measurements. The llama.cpp series is 137 patches on the pin `d81235049`; the new ones are `metal/0123`-`0125`.
