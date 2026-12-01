@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.6] - 2026-12-01
+
+A model-architecture release for the 64-lane FirePro D700 (wave64) cards: the Flint MoE architecture loads and runs through the Dynamic MoE plan, the four-way flash-attention decode split takes precedence over the head-128 wg32 form at a KV length of 3072 or more, and the flash-attention lookups of kernel variants that do not exist (wide heads, quantised KV) are gone. The llama.cpp series is 145 patches on the pin `d81235049`; the new ones are `metal/0129`, `model/0130`, `metal/0131`, `moe/0132` and `metal/0134`.
+
+### Changed
+
+- **Decode on a wave64 card at a KV length of 3072 or more, head-128 flash attention, default against the 0.2.5 path (`XEON_FA_VEC_NWG=1`) on the shipped 0.2.6 engine:** Qwen3-0.6B Q8_0 48.81/48.77 against 40.25/40.25 t/s at context depth 4096, card 1, `XEON_FA_AMD=1`, `llama-bench -ngl 99 -p 0 -n 128 -r 2 -fa 1 -d 4096 -ub 128`, 2 rounds, warmup discarded (method in the release notes). An explicit `XEON_FA_WG_DK128_MIN_KV` still wins, `XEON_FA_VEC_NWG=1` restores 0.2.5 exactly, and depths above 4096 were not measured.
+- **The other decode defaults are unchanged since 0.2.5** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack, FA two-rows, the 0128 G=4); R2 confirms each still takes effect.
+
+### Added
+
+- **The Flint MoE architecture** (`model/0130`, backport of upstream ggml-org/llama.cpp `a37cc46104` plus the jinja hex-escape fix `9febe63d5a`): flint-UD-Q5_K_XL (29.9 GB) loads through the Dynamic MoE plan (experts on the host, the rest on the card) and answers "The capital of France is Paris."; tool calls work (XML tool-call format, `get_weather`). Dev build, engine `v0.2.6-rc-avx1` (pin `d81235049` + 145 patches), card 1, `--jinja`, `-c 16384`, `--dynamic-moe on`, one launch per arm, server timings, all reasoning at max_tokens 256: no draft 15.17 t/s (624-token prompt 77.17 t/s, 256 tokens 15.08 t/s, tools 15.73 t/s); DFlash draft the same answers and tool call, 12.63 / 13.23 / 14.79 t/s (accepted 7/15, 55/99, 2/3) — two observations, not a ratio: on this hardware the draft arm read lower than no draft; the app's Dynamic MoE launch adds no draft model, so it runs the no-draft arm (method in the release notes).
+- **Wide-head (dk256/dk512) flash-attention decode twins behind `XEON_FA_WIDE_NWG=2/4/8`, `XEON_FA_WIDE_ROWS=1` and `XEON_FA_WIDE_MIN_KV`** (`metal/0131`), off by default (the default stays wg32); the sweep found no twin beat wg32 at depth 4096 on Ornith-1.5-9B (method in the release notes).
+
+### Fixed
+
+- **The engine no longer looks up flash-attention kernel variants that do not exist** (`metal/0131` + `metal/0134`): wide heads and q8_0/quantised KV (such as a DFlash draft's q8_0 cache) no longer print "kernel not found in any metal library"; selection unchanged.
+- **Ported from ToshLLM 0.88.1-0.88.2** (credit ToshLLM; `moe/0132` and the server changes): a Dynamic MoE layer whose expert banks the card has no batched multiply kernel for stays on the host instead of failing; the chat watchdog counts tool-call argument streaming as progress, so long tool calls are no longer cut off as stalled; the server log says which limit stopped the engine; the default reply length is now 8192 tokens (was 2048), kept when the user set one.
+
+### Known issues
+
+F3 does not help on a tensor split (the numbers are in 0.2.5's notes). The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. A rare silent server exit right after Metal init was seen twice on the 35B Q6_K (relaunch works; under investigation). The `MCPStdioTransportTests` race remains.
+
 ## [0.2.5] - 2026-12-01
 
 A deep-decode release for the 64-lane FirePro D700 (wave64) cards: at a KV length of 3072 or more the flash-attention decode kernel splits the KV cache four ways across workgroups and merges the partial results, and the shape switches behind the sweep are added. The llama.cpp series is 140 patches on the pin `d81235049`; the new ones are `metal/0126`-`0128`.
