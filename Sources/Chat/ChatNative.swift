@@ -403,6 +403,12 @@ final class StreamBuffer: @unchecked Sendable {
         return !done && liveness.stalled(now: now)
     }
 
+    /// What the watchdog saw when it gave up, for the engine's log.
+    func stallReport(now: Date = Date()) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return liveness.report(now: now)
+    }
+
     /// The latest snapshot if it changed since the last take (or the stream
     /// ended); nil when there is nothing new to render.
     func take() -> (reasoning: String, visible: String, speed: Double?, progress: Double?, done: Bool)? {
@@ -437,6 +443,8 @@ private struct AgentRunContext {
 
 @MainActor
 final class ChatStore: ObservableObject {
+    /// Room for the medium reasoning budget and an answer after it.
+    nonisolated static let defaultMaxTokens = 8_192
     nonisolated static func reasoningBudget(for effort: String) -> Int? {
         switch effort {
         case "minimal": 128
@@ -1103,6 +1111,8 @@ final class ChatStore: ObservableObject {
                         dropLeadingSpace = accumulator.visible.isEmpty
                     }
                     if let progress = event.progress { buffer.writeProgress(progress) }
+                    // tool call arguments stream without text, and a long one outlasts the text limit
+                    if event.receivedToolCall { buffer.note() }
                     if event.receivedContent {
                         let now = Date()
                         if tFirst == nil { tFirst = now }
@@ -1907,7 +1917,7 @@ final class ChatStore: ObservableObject {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.generating else { return }
                 if stream.stalled() {
-                    self.handleStreamStall()
+                    self.handleStreamStall(reason: stream.stallReport())
                     return
                 }
             }
@@ -1916,11 +1926,12 @@ final class ChatStore: ObservableObject {
 
     /// The engine stopped producing tokens while alive: treat it as a driver
     /// deadlock, stop the engine to free its memory, and tell the user.
-    private func handleStreamStall() {
-        AppLog.chat.error("stream stalled; stopping engine")
+    private func handleStreamStall(reason: String) {
+        AppLog.chat.error("stream stalled, \(reason, privacy: .public); stopping engine")
         task?.cancel()
         task = nil
         watchdog = nil
+        ServerManager.shared.active.note("the chat stopped the engine: \(reason)")
         ServerManager.shared.active.stop()
         lastError = Self.stallMessage(moe: ServerSettings.modelIsMoE(
             at: UserDefaults.standard.string(forKey: SettingsKeys.modelPath) ?? ""))
@@ -2875,7 +2886,7 @@ struct NativeChatView: View {
     @EnvironmentObject var models: ModelStore
     @EnvironmentObject var control: ControlPanelState
     @AppStorage(SettingsKeys.chatTemp) private var temperature = 0.7
-    @AppStorage(SettingsKeys.chatMaxTokens) private var maxTokens = 2048
+    @AppStorage(SettingsKeys.chatMaxTokens) private var maxTokens = ChatStore.defaultMaxTokens
     @AppStorage(SettingsKeys.chatSystem) private var systemPrompt = ""
     @AppStorage(SettingsKeys.chatThinking) private var thinkingEnabled = true
     @AppStorage(SettingsKeys.chatReasoningEffort) private var reasoningEffort = "medium"
@@ -2971,6 +2982,11 @@ struct NativeChatView: View {
 
     private var maxTokensIsLarge: Bool {
         contextLimit > 0 && Double(maxTokens) / Double(contextLimit) > 0.5
+    }
+
+    /// The reasoning budget alone can spend the whole reply limit, leaving nothing for the answer.
+    private var reasoningFillsMaxTokens: Bool {
+        thinkingEnabled && (ChatStore.reasoningBudget(for: supportedReasoningEffort(reasoningEffort)) ?? 0) >= maxTokens
     }
 
     /// Levels the loaded model's template validates; the usual four when it
@@ -3954,9 +3970,13 @@ struct NativeChatView: View {
                 Label(AppInfo.branded("Response tokens"),
                       systemImage: "text.line.last.and.arrowtriangle.forward")
             }
-            .infoTip(AppInfo.branded("Maximum tokens the model may generate this turn, including reasoning and visible answer. It does not increase context. Recommended: 2,048–4,096."))
+            .infoTip(AppInfo.branded("Maximum tokens the model may generate this turn, including reasoning and visible answer. It does not increase context. Recommended: 8,192; a reasoning model spends much of it thinking."))
             if maxTokensIsLarge {
                 Label(AppInfo.branded("This limit reserves more than half the context for a single response."),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            } else if reasoningFillsMaxTokens {
+                Label(AppInfo.branded("Reasoning can use up this whole limit and cut the answer."),
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
             }

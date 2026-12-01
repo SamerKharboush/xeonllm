@@ -1,0 +1,51 @@
+# 0132: a Dynamic MoE layer whose expert banks the card cannot multiply stays on the host
+#
+# What. build_moe_ffn() asks the device that owns the layer's arena whether it can run
+# MUL_MAT_ID on each of the three banks (gate, up, down) at this batch size, with the same
+# shapes the graph will use. A bank of a type with no wave64 mul_mat_id kernel (the supports_op
+# allowlist in ggml-metal-device.m) makes dmoe_shape_ok false, so the layer falls back to the
+# host path instead of publishing slots the GPU cannot fill.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/19-port-toshllm-0-88-1-0-88-2.md item 2, upstream
+# ToshLLM commit 3e3df0a93 (Inkling 2 work, generic per-layer guard only; the looped-model and
+# SiTU parts are not ported). Mixed execution runs the join on the GPU, so every bank of the
+# layer has to be a type the card can multiply: a bank the device refuses used to reach dispatch
+# and abort there. The guard is a supports_op query, no new state.
+#
+# Measured by: not measured on hardware here (the brief forbids GPU programs). The added code
+# only builds three throwaway tensors in a no_alloc context, calls ggml_backend_dev_supports_op
+# and frees the context; the shapes are the ones the graph uses two lines below.
+#
+# Reuses. dmoe->arena_gate/arena_up/arena_down (llama-xeon-dmoe.h, set at dmoe_init),
+# n_expert_used and n_tokens (this function), ggml_backend_dev_supports_op (ggml-backend.h,
+# already included through llama-xeon-dmoe.h).
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2330,6 +2330,27 @@
+             (plain_swiglu || oai || gelu) &&
+             llama_xeon_dmoe_accept(dmoe, oai ? 1 : gelu ? 2 : 0, oai ? 1.702f : 0.0f, oai ? 7.0f : 0.0f,
+                                    gate_exps_b != nullptr, up_exps_b != nullptr);
++        // the join runs on the GPU, so the GPU must multiply every expert bank of the layer at
++        // this batch size: a bank of a type the card cannot run (no wave64 mul_mat_id kernel)
++        // stays on the host, and the layer with it, instead of aborting at dispatch
++        if (dmoe_shape_ok) {
++            ggml_backend_buffer_t buf = dmoe->arena_down->buffer;
++            ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
++            ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
++            ggml_context * tmp = dev ? ggml_init(ip) : nullptr;
++            dmoe_shape_ok = tmp != nullptr;
++            ggml_tensor * ids = tmp ? ggml_new_tensor_2d(tmp, GGML_TYPE_I32, n_expert_used, n_tokens) : nullptr;
++            for (ggml_tensor * w : { dmoe->arena_gate, dmoe->arena_up, dmoe->arena_down }) {
++                if (w == nullptr || !dmoe_shape_ok) {
++                    continue;
++                }
++                ggml_tensor * b = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, w->ne[0], w == dmoe->arena_down ? n_expert_used : 1, n_tokens);
++                dmoe_shape_ok = ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(tmp, w, b, ids));
++            }
++            if (tmp) {
++                ggml_free(tmp);
++            }
++        }
+         if (!dmoe_shape_ok || n_tokens > XEON_DMOE_MAX_TOKENS) {
+             dmoe = nullptr;
+         }
