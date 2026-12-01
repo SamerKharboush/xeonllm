@@ -1,0 +1,206 @@
+# 0131: wide-head (dk256/dk512) FA decode twins behind XEON_FA_WIDE_NWG / XEON_FA_WIDE_ROWS,
+# and no more wide-head lookups of twins that do not exist
+#
+# What. fa.metal: a FA_AMD_SHAPEWIDE_* family next to the dk128 FA_AMD_SHAPE128_* macros,
+# instantiating for dk256/dv256 and dk512/dv512 f16 K/V, in both wave64 forms the dispatch
+# builds (w64 nsg 8, w64_lds32 nsg 4 - the wide-head host path selects lds32 today: the
+# lds32-first swap at ggml_metal_op_flash_attn_ext runs for every wave64 shape, and the
+# evidence .scratch/xeonllm-0-2/evidence/t07/fa-wide/def-d4096-r1.err shows the dk256 load
+# asking for "..._w64_lds32_rows2"), the twins the sweep needs: _rows2 (ROWS=2, NWG=1),
+# _g2/_g4/_g8 (ROWS=1, NWG=G) and _rows2_g2/_rows2_g4/_rows2_g8 (ROWS=2, NWG=G) - 7 per
+# form, 28 new kernel functions. The rows-of-2 loop is generic in DK (kreg[ROWS][NCK],
+# vreg[ROWS][NCV], NCK/NCV scale with DK); ROWS=2 register cost is 2*NCK+2*NCV+NCK+NCV
+# float4 = 96 VGPR at SUBW 16 (dk256) / 32 (dk512), inside the 256 budget, and sh_acc is
+# unchanged from the plain twin, so no width is skipped. No existing instantiation and no
+# kernel body change.
+# ggml-metal-ops.cpp, wave64 only (simd width 64), ne01 == 1, !has_sinks, f16 K/V,
+# ne00 == ne20 in {256, 512}:
+#   XEON_FA_WIDE_NWG=<G> (2/4/8): when set and ne11 >= XEON_FA_WIDE_MIN_KV (new env,
+#     default 1024) take the _gG twin INSTEAD of wg32; on a miss keep wg32 exactly as
+#     today, silently.
+#   XEON_FA_WIDE_ROWS=1: use the _rows2 twin (and _rows2_gG with XEON_FA_WIDE_NWG).
+#   default (neither set): exactly today's selection (wg32 at ne11 >= 1024, plain below),
+#     EXCEPT the 0125 rows block no longer looks up wide-head rows2 names at all (no
+#     "kernel not found" line on a default wide-head load).
+#   one "fa-vec-wide" info line per pipeline choice when a new twin is selected, naming
+#   the pipeline and G.
+#
+# Why. Ticket 07. Engine = pin d81235049 + 141 patches through patches/llama/metal/0129
+# (committed 4c07311). Today a wide-head decode (ne00 = 256 or 512, or 576/512, 320/256)
+# on wave64 takes the wg32 form at ne11 >= 1024 and the plain form below. Every dk256
+# load prints two "kernel not found" E lines (evidence
+# .scratch/xeonllm-0-2/evidence/t07/fa-wide/def-d4096-r1.err):
+#   base = 'kernel_flash_attn_ext_vec_amd_dk256_kf16_vf16_w64_lds32_rows2'
+#   base = 'kernel_flash_attn_ext_vec_amd_dk256_kf16_vf16_w64_wg32_lds32_rows2'
+# i.e. the 0125 rows block asks for rows2 twins that are only instantiated for dk128.
+# Measured (orchestrator, engine v0.2.5-0129-avx1, card 1, XEON_FA_AMD=1, Ornith-1.5-9B
+# IQ3_M (qwen35, dk256, 16 heads / 4 KV heads, 8 attention layers of 33), llama-bench
+# -ngl 99 -p 0 -n 64 -r 2 -fa 1 -ub 128, 2 rounds, arm order reversed, warmup discarded;
+# t/s r1/r2): d4096 default (wg32) 8.196/8.204, XEON_FA_WG_DISABLE=1 (unsplit)
+# 7.971/7.964; d1024 default 8.167/8.210, unsplit 8.214/8.226. Evidence
+# .scratch/xeonllm-0-2/evidence/t07/fa-wide/gpu.log. For dk128 the 0129 G=4 twin beat
+# wg32 at d4096 (0.6B: 48.74/48.85 vs 40.26/40.27, 0129 header). Depths above 4096
+# cannot be measured on this machine (deep-prefill limit).
+#
+# Design. Kernel: the FA_AMD_SHAPEWIDE_1/_G/_M macros are the FA_AMD_SHAPE128_* macros
+# with the head width as a parameter and ROWS free (1 or 2); the host name is
+# "kernel_flash_attn_ext_vec_amd_dk<dk>_kf16_vf16_<sfx>[_rows2][_g<G>]", the same
+# builder the host composes (fa_amd_pipeline + the lds32 suffix the swap appended).
+# Host: the wide block sits right after the lds32 fallback, before the 0125 rows block;
+# it builds the name off fa_amd_pipeline (never the wg32 name) plus "_lds32" when
+# lds32_taken, appends _rows2 / _gG, looks the twin up, and on a hit sets pipeline and
+# fa_amd_nwg = G and prints the fa-vec-wide line; on a miss it does nothing, so the wg32
+# pipeline and fa_amd_nwg = 32 stay untouched. The 0125 rows block gains
+# "&& !fa_wide_shape" so a wide head never looks up the dk128 _rows2 name; the generic
+# 0126 shape branch gains the same guard (its _sS/_gG names are dk128-only); the 0123
+# ablate block gains it too (_ablN twins are dk128-only). The 0129 G=4-over-wg32 branch
+# is untouched (it requires ne00 == 128). The only fa_amd_nwg readers below the block
+# are the dispatch grid (ne03*fa_amd_nwg), the tmp-vs-dst buffer pick, and the reduce
+# (ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, fa_amd_nwg)),
+# and all run after it, so none sees 32 when a G twin is chosen. The tmp buffer is
+# sized for nwg=32, so G in {2,4,8} fits; the reduce is built per (dv, nwg) as function
+# constants, so every G builds. fa_amd_nsg is the twin's nsg already (8 plain, 4 lds32,
+# after the wave64 /2 and the swap halving).
+#
+# Numerics. G>1 and rows2 are split-and-merge with vec_reduce / the batched online
+# softmax over the same partials; they differ only in the partition count and the
+# summation order. Same class of reassociation metal/0124/0126/0128/0129 already made,
+# inside the FLASH_ATTN_EXT tolerance (5e-4 NMSE); texts may differ on near ties.
+#
+# Measured by: orchestrator, 2026-12-01. Engine v0.2.5-wide-avx1 (pin d81235049 + 142 patches,
+# AVX1), card 1, XEON_FA_AMD=1, Ornith-1.5-9B IQ3_M (qwen35, dk256, 16/4 heads, 8 attention
+# layers of 33), llama-bench -ngl 99 -p 0 -n 64 -r 2 -fa 1 -ub 128, 2 rounds (arm order
+# reversed in round 2), warmup discarded; tg64 t/s r1/r2. Evidence
+# .scratch/xeonllm-0-2/evidence/t07/fa-0131/gpu.log.
+#   d4096: wg32 (default) 8.213/8.220; G2 8.158/8.224; G4 8.157/8.172; G8 8.108/8.169;
+#          rows2_g4 8.101/8.173; rows2 (unsplit) 8.013/8.043.
+#   d1024: wg32 (default) 8.184/8.173; G2 8.181/8.171; G4 8.282/8.270; G8 8.275/8.288;
+#          rows2_g4 8.261/8.270; rows2 (unsplit) 8.226/8.219.
+# FLASH_ATTN_EXT 1995/1995 with no switch, with XEON_FA_WIDE_NWG=4 (fa-vec-wide lines 2) and with
+# XEON_FA_WIDE_ROWS=1 XEON_FA_WIDE_NWG=2 (lines 4). Decision (orchestrator): the default stays
+# wg32. At d4096 no twin beats it; at d1024 G4/G8 read higher in both rounds, but d2048 and the
+# crossover are unmeasured, the model's attention share is 8 of 33 layers, and dk512 has no model
+# on hand, so the switches stay opt-in for diagnosis. The shipped change is the end of the two
+# spurious "kernel not found" lookups on every wide-head load.
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index fc40f7515..77d088766 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5888,6 +5888,58 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_name);
+         }
+ 
++        // 0131: wide-head (dk256/dk512) f16 twins behind XEON_FA_WIDE_NWG / XEON_FA_WIDE_ROWS.
++        // The 0125 rows and 0126 shape twins are dk128-only, so a wide head used to ask for
++        // _rows2 names that do not exist (two "kernel not found" lines per load). This block
++        // owns every twin lookup for these shapes: with neither env set it looks up nothing
++        // (today's wg32/plain selection, no E line). XEON_FA_WIDE_NWG=G takes the _gG twin
++        // instead of wg32 at ne11 >= XEON_FA_WIDE_MIN_KV (default 1024); a miss keeps the
++        // wg32 pipeline silently. XEON_FA_WIDE_ROWS=1 takes _rows2 (or _rows2_gG with NWG).
++        static const int fa_wide_nwg = []() -> int {
++            const char * s = XEON_ENV("XEON_FA_WIDE_NWG");
++            if (s == nullptr) return 0;
++            if (s[0] == '2' && s[1] == '\0') return 2;
++            if (s[0] == '4' && s[1] == '\0') return 4;
++            if (s[0] == '8' && s[1] == '\0') return 8;
++            return 0;
++        }();
++        static const int fa_wide_rows = []() {
++            const char * s = XEON_ENV("XEON_FA_WIDE_ROWS");
++            return s && s[0] == '1' && s[1] == '\0' ? 1 : 0;
++        }();
++        static const int fa_wide_min_kv = []() {
++            const char * s = XEON_ENV("XEON_FA_WIDE_MIN_KV");
++            return s ? atoi(s) : 1024;
++        }();
++        const bool fa_wide_shape = props_dev->simd_width == 64 && ne01 == 1 && !has_sinks &&
++                                   fa_amd_f16_kv && ne00 == ne20 && (ne00 == 256 || ne00 == 512);
++        const int fa_wide_g = fa_wide_shape && fa_wide_nwg != 0 && ne11 >= fa_wide_min_kv
++                            ? fa_wide_nwg : 1;
++        if (fa_wide_shape && (fa_wide_g != 1 || fa_wide_rows)) {
++            // the name hangs off the plain pipeline (never the wg32 one), with the lds32
++            // suffix in front when the swap above was taken, as the FA_AMD_SHAPEWIDE macros
++            // instantiate it
++            char wide_name[160];
++            snprintf(wide_name, sizeof(wide_name), "%s%s", fa_amd_pipeline,
++                     lds32_taken ? "_lds32" : "");
++            if (fa_wide_rows) {
++                strncat(wide_name, "_rows2", sizeof(wide_name) - strlen(wide_name) - 1);
++            }
++            if (fa_wide_g != 1) {
++                char sfx[16];
++                snprintf(sfx, sizeof(sfx), "_g%d", fa_wide_g);
++                strncat(wide_name, sfx, sizeof(wide_name) - strlen(wide_name) - 1);
++            }
++            auto wide = ggml_metal_fa_amd_pipeline(lib, wide_name);
++            if (wide.pipeline) {
++                pipeline = wide;
++                fa_amd_nwg = fa_wide_g; // the dispatch, tmp binding and reduce read this
++                if (ggml_metal_fa_amd_first_time("fa-vec-wide", wide_name)) {
++                    fprintf(stderr, "fa-vec-wide: nwg %d pipeline %s\n", fa_wide_g, wide_name);
++                }
++            }
++        }
++
+         // 0125: XEON_FA_VEC_ROWS unset -> 2 on a wave64 device (simd width 64), 1 elsewhere;
+         // "1" -> the plain pipeline (opt-out); "2"/"4" -> as 0124; anything else -> the default.
+         // Only the env parse is cached; the default is re-decided per call against the device.
+@@ -5905,7 +5957,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         }();
+         const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
+             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
+-        if (fa_vec_rows_on > 1) {
++        if (fa_vec_rows_on > 1 && !fa_wide_shape) { // 0131: wide shapes use fa-vec-wide
+             char rows_name[128];
+             snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows_on);
+             auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
+@@ -5972,7 +6024,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                     fprintf(stderr, "fa-vec-shape: subw %d nwg 4 pipeline %s\n", fa_vec_subw, g4_name);
+                 }
+             }
+-        } else if (fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) {
++        } else if (!fa_wide_shape && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131
+             char shape_name[160];
+             snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
+             if (fa_vec_subw != 8) {
+@@ -6005,7 +6057,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             const char * s = XEON_ENV("XEON_FA_VEC_ABLATE");
+             return s ? atoi(s) : 0;
+         }();
+-        if (fa_vec_abl > 0) {
++        if (fa_vec_abl > 0 && !fa_wide_shape) { // 0131: _ablN twins are dk128-only
+             char abl_name[128];
+             snprintf(abl_name, sizeof(abl_name), "%s_abl%d", fa_amd_name, fa_vec_abl);
+             auto abl = ggml_metal_fa_amd_pipeline(lib, abl_name);
+diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
+index fc4a6956a..3c441e138 100644
+--- a/ggml/src/ggml-metal/kernels/fa.metal
++++ b/ggml/src/ggml-metal/kernels/fa.metal
+@@ -549,6 +549,26 @@ FA_AMD_SHAPE128(4, "w64_lds32")
+ #undef FA_AMD_SHAPE128_G
+ #undef FA_AMD_SHAPE128_1
+ 
++// 0131 wide-head twins: XEON_FA_WIDE_NWG=G / XEON_FA_WIDE_ROWS=1 append _gG / _rows2 /
++// _rows2_gG to the dk256/dk512 f16 w64 name, so the host asks for these instead of the wg32
++// form (the dk128 rows/shape twins above are dk128-only). NWG and ROWS are the existing
++// template parameters; SUBWP matches the wide instantiations (16 for dk256, 32 for dk512).
++// Both wave64 forms the dispatch builds (plain w64 nsg 8, w64_lds32 nsg 4). ROWS=2 costs
++// 2*NCK + 2*NCV + NCK + NCV = 24 float4 = 96 VGPR per lane at SUBW 16/32, inside the 256
++// budget; sh_acc[NG*SAS] is unchanged from the plain twin (NG 32/16), inside 32 KB.
++#define FA_AMD_SHAPEWIDE_1(dk, nsg, sfx, subw)     template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_kf16_vf16_" sfx "_rows2")]] kernel flash_attn_ext_vec_amd_t         kernel_flash_attn_ext_vec_amd<dk, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, 1, subw, 0, 0, 2>;
++#define FA_AMD_SHAPEWIDE_G(dk, nsg, nwg, sfx, subw)     template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_kf16_vf16_" sfx "_g" #nwg)]] kernel flash_attn_ext_vec_amd_t         kernel_flash_attn_ext_vec_amd<dk, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, nwg, subw, 0, 0, 1>;
++#define FA_AMD_SHAPEWIDE_M(dk, nsg, nwg, sfx, subw)     template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_kf16_vf16_" sfx "_rows2_g" #nwg)]] kernel flash_attn_ext_vec_amd_t         kernel_flash_attn_ext_vec_amd<dk, nsg, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 64, nwg, subw, 0, 0, 2>;
++#define FA_AMD_SHAPEWIDE(dk, nsg, sfx, subw)     FA_AMD_SHAPEWIDE_1(dk, nsg, sfx, subw)     FA_AMD_SHAPEWIDE_G(dk, nsg,  2, sfx, subw)     FA_AMD_SHAPEWIDE_G(dk, nsg,  4, sfx, subw)     FA_AMD_SHAPEWIDE_G(dk, nsg,  8, sfx, subw)     FA_AMD_SHAPEWIDE_M(dk, nsg,  2, sfx, subw)     FA_AMD_SHAPEWIDE_M(dk, nsg,  4, sfx, subw)     FA_AMD_SHAPEWIDE_M(dk, nsg,  8, sfx, subw)
++FA_AMD_SHAPEWIDE(256, 8, "w64", 16)
++FA_AMD_SHAPEWIDE(256, 4, "w64_lds32", 16)
++FA_AMD_SHAPEWIDE(512, 8, "w64", 32)
++FA_AMD_SHAPEWIDE(512, 4, "w64_lds32", 32)
++#undef FA_AMD_SHAPEWIDE
++#undef FA_AMD_SHAPEWIDE_M
++#undef FA_AMD_SHAPEWIDE_G
++#undef FA_AMD_SHAPEWIDE_1
++
+ // DK=72 (vision towers: qwen3vl_merger and SigLIP are 1152/16). f16 only: 72 is
+ // not a multiple of the 32-element quant block, so quantized K/V cannot occur.
+ // DV4=18 is not a power of two, so the auto subw would break the shuffle reduction;
