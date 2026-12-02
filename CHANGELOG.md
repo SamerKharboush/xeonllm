@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.7] - 2026-12-02
+
+A decode-and-app release for the 64-lane FirePro D700 (wave64) cards: with a q8_0 KV cache (opt-in) the head-128 flash-attention decode takes the four-way split at a KV length of 3072 or more, the app's DFlash "Auto" stays off when a MoE's experts run on the host, and the engine log records the launch memory and exit reason and retries a silent startup exit once. The llama.cpp series is 146 patches on the pin `d81235049`; the new one is `metal/0135`.
+
+### Changed
+
+- **Decode on a wave64 card at a KV length of 3072 or more, head-128 flash attention, q8_0 K/V (opt-in), 0135 against the 0.2.6 engine:** Qwen3-4B Q4_K_M (q8_0 KV) 12.880/12.893 against 12.616/12.616 t/s and Qwen3-8B Q4_K_M (q8_0 KV) 11.540/11.534 against 11.389/11.378 at context depth 4096, card 1, `XEON_FA_AMD=1`, `llama-bench -ngl 99 -fa 1 -ub 128 -r 2`, 2 rounds reversed (method in the release notes); on the shipped 0.2.7 engine the same Qwen3-4B q8_0 arm reads 12.891/12.897 against 12.621/12.618 t/s; the q8_0 two-row kernel runs only where the four-way split replaces it (a first build sent DFlash draft batches to it; caught in R3, fixed before release) with `XEON_FA_VEC_NWG=1`. Below 3072 nothing changes. The default KV cache stays f16 (f16 decodes faster at both depths on both models; the numbers are in the release notes).
+- **DFlash "Auto" stays off when a MoE's experts run on the host** (`--n-cpu-moe`): Auto now requires a full-GPU plan; "Forced" still drafts, and the Dynamic MoE plan already added a draft only on a full-GPU plan. For flint with host experts the draft arm read lower (two observations, not a ratio; the numbers are in the release notes).
+- **The other decode defaults are unchanged since 0.2.6** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack, FA two-rows, the 0128 G=4); R2 confirms each still takes effect.
+- **Not changed, measured: the Dynamic MoE plan keeps f16 for flint** (ticket 23): q8_0 KV gives the experts more card memory but decodes lower, so the planner keeps choosing f16 (method in the release notes).
+
+### Fixed
+
+- **The engine log now records free and inactive memory at each launch and, when the engine exits, whether it exited or died on a signal, the status, uptime and state; a silent startup exit (status 0, or a signal that is not a stop) before it ever served is relaunched once** (ticket 21). Ordinary load failures keep their existing handling.
+
+### Known issues
+
+F3 does not help on a tensor split. The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. A larger Dynamic MoE expert arena (more free VRAM at launch) slows the 35B DFlash draft arm (8.3 against 13.3 t/s; the 0.2.6 engine reads the same in that state; ticket 28). A rare silent server exit right after Metal init was seen twice on the 35B Q6_K; the app now logs the cause and retries once (ticket 21 stays on watch). The `MCPStdioTransportTests` race remains.
+
 ## [0.2.6] - 2026-12-01
 
 A model-architecture release for the 64-lane FirePro D700 (wave64) cards: the Flint MoE architecture loads and runs through the Dynamic MoE plan, the four-way flash-attention decode split takes precedence over the head-128 wg32 form at a KV length of 3072 or more, and the flash-attention lookups of kernel variants that do not exist (wide heads, quantised KV) are gone. The llama.cpp series is 145 patches on the pin `d81235049`; the new ones are `metal/0129`, `model/0130`, `metal/0131`, `moe/0132` and `metal/0134`.
