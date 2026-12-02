@@ -49,7 +49,60 @@
 # Prefill -p 512 d0/d2048 unchanged by 0135 (FA vec not on that path). FLASH_ATTN_EXT 1999/1999.
 # Decision: q8_0 KV stays opt-in (f16 decodes faster at both depths on both models); 0135 makes
 # q8_0 take the four-way twin at >= 3072 only.
+#
+# Fix (0.2.7 R3). DFlash DRAFT verification runs the draft with -ctkd q8_0 -ctvd q8_0 and
+# submits a multi-row batch (ne01 > 1). The 0125 rows block had no ne01 == 1 guard, and the
+# 0128/0129 G=4 branch (which requires ne01 == 1) never runs for a multi-row batch, so the
+# plain q8_0 _rows2 twin (already measured slower at ne01 == 1) ran on those batches. In
+# 0.2.7 R3 the draft server logged "fa-vec-rows: ROWS 2 pipeline
+# kernel_flash_attn_ext_vec_amd_dk128_kq8_0_vq8_0_w64_lds32_rows2" (absent in 0.2.6) and
+# decode with the draft fell to flint 0.34 / 0.22 / 0.23 / 0.14 t/s (0.2.6: 12.05 / 11.65 /
+# 11.06) and 35B Q6_K 8.40 t/s (0.2.6: 13.25). The q8_0 term of fa_amd_rows_kv now also
+# requires ne01 == 1 && !has_sinks, the single-row conditions of the 0128/0129 G=4 branch,
+# so a q8_0 _rows2 lookup happens only where the G=4 twin replaces it. f16 is unchanged.
+# tests/test-backend-ops.cpp: additionally one multi-row dk128 q8_0 GQA {16/8} case
+# (n_kv 3585 >= 3072, 16 query rows, ne01 > 1) guarding that multi-row batches skip _rows2.
 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5957,7 +5957,17 @@
+         }();
+         const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
+             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
+-        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_f16_kv) { // 0131/0134: dk128 f16 twins only
++        // 0135: the 0125 rows and 0129 shape twins exist for f16 K/V (fa_amd_f16_kv) and for
++        // q8_0 K/V at dk128, but the q8_0 term applies only where the 0128/0129 four-way (G=4)
++        // split is taken: ne11 at or above the same fa_vec_nwg_deep threshold, and not the
++        // XEON_FA_VEC_NWG=1 opt-out (which restores the plain q8_0 path). Below the threshold a
++        // q8_0 decode keeps the 0.2.6 plain pipeline (no _rows2 lookup). The 0131 wide block
++        // stays f16-only (fa_amd_f16_kv).
++        const bool fa_amd_rows_kv =
++            fa_amd_f16_kv ||
++            (op->src[1]->type == GGML_TYPE_Q8_0 && op->src[2]->type == GGML_TYPE_Q8_0 &&
++             ne00 == 128 && ne20 == 128 && ne11 >= fa_vec_nwg_deep && fa_vec_nwg != 1 && ne01 == 1 && !has_sinks);
++        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_rows_kv) { // 0131/0134/0135: dk128 f16+q8_0 twins
+             char rows_name[128];
+             snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows_on);
+             auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
+@@ -6003,7 +6013,7 @@
+         const bool fa_vec_g4_over_wg32 =
+             fa_vec_nwg < 0 && fa_vec_rows_abl == 0 && wg_dk128_env < 0 &&
+             props_dev->simd_width == 64 && ne11 >= fa_vec_nwg_deep &&
+-            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_f16_kv && wg_dk128;
++            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_rows_kv && wg_dk128;
+         if (fa_vec_rows_on == 1) {
+             if ((fa_vec_subw != 8 || fa_vec_nwg > 1) &&
+                 ggml_metal_fa_amd_first_time("fa-vec-shape", "rows1")) {
+@@ -6024,7 +6034,7 @@
+                     fprintf(stderr, "fa-vec-shape: subw %d nwg 4 pipeline %s\n", fa_vec_subw, g4_name);
+                 }
+             }
+-        } else if (!fa_wide_shape && fa_amd_f16_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134
++        } else if (!fa_wide_shape && fa_amd_rows_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134/0135
+             char shape_name[160];
+             snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
+             if (fa_vec_subw != 8) {
 diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/fa.metal
 --- a/ggml/src/ggml-metal/kernels/fa.metal
 +++ b/ggml/src/ggml-metal/kernels/fa.metal
@@ -83,50 +136,10 @@ diff --git a/ggml/src/ggml-metal/kernels/fa.metal b/ggml/src/ggml-metal/kernels/
  // 0131 wide-head twins: XEON_FA_WIDE_NWG=G / XEON_FA_WIDE_ROWS=1 append _gG / _rows2 /
  // _rows2_gG to the dk256/dk512 f16 w64 name, so the host asks for these instead of the wg32
  // form (the dk128 rows/shape twins above are dk128-only). NWG and ROWS are the existing
-diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
---- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
-+++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -5957,7 +5957,17 @@
-         }();
-         const int fa_vec_rows_on = fa_vec_rows > 0 ? fa_vec_rows
-             : (fa_vec_rows_abl > 0 || props_dev->simd_width != 64 ? 1 : 2);
--        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_f16_kv) { // 0131/0134: dk128 f16 twins only
-+        // 0135: the 0125 rows and 0129 shape twins exist for f16 K/V (fa_amd_f16_kv) and for
-+        // q8_0 K/V at dk128, but the q8_0 term applies only where the 0128/0129 four-way (G=4)
-+        // split is taken: ne11 at or above the same fa_vec_nwg_deep threshold, and not the
-+        // XEON_FA_VEC_NWG=1 opt-out (which restores the plain q8_0 path). Below the threshold a
-+        // q8_0 decode keeps the 0.2.6 plain pipeline (no _rows2 lookup). The 0131 wide block
-+        // stays f16-only (fa_amd_f16_kv).
-+        const bool fa_amd_rows_kv =
-+            fa_amd_f16_kv ||
-+            (op->src[1]->type == GGML_TYPE_Q8_0 && op->src[2]->type == GGML_TYPE_Q8_0 &&
-+             ne00 == 128 && ne20 == 128 && ne11 >= fa_vec_nwg_deep && fa_vec_nwg != 1);
-+        if (fa_vec_rows_on > 1 && !fa_wide_shape && fa_amd_rows_kv) { // 0131/0134/0135: dk128 f16+q8_0 twins
-             char rows_name[128];
-             snprintf(rows_name, sizeof(rows_name), "%s_rows%d", fa_amd_name, fa_vec_rows_on);
-             auto rows = ggml_metal_fa_amd_pipeline(lib, rows_name);
-@@ -6003,7 +6013,7 @@
-         const bool fa_vec_g4_over_wg32 =
-             fa_vec_nwg < 0 && fa_vec_rows_abl == 0 && wg_dk128_env < 0 &&
-             props_dev->simd_width == 64 && ne11 >= fa_vec_nwg_deep &&
--            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_f16_kv && wg_dk128;
-+            ne01 == 1 && !has_sinks && ne00 == 128 && ne20 == 128 && fa_amd_rows_kv && wg_dk128;
-         if (fa_vec_rows_on == 1) {
-             if ((fa_vec_subw != 8 || fa_vec_nwg > 1) &&
-                 ggml_metal_fa_amd_first_time("fa-vec-shape", "rows1")) {
-@@ -6024,7 +6034,7 @@
-                     fprintf(stderr, "fa-vec-shape: subw %d nwg 4 pipeline %s\n", fa_vec_subw, g4_name);
-                 }
-             }
--        } else if (!fa_wide_shape && fa_amd_f16_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134
-+        } else if (!fa_wide_shape && fa_amd_rows_kv && fa_amd_nwg == 1 && (fa_vec_subw != 8 || fa_vec_g != 1)) { // 0131/0134/0135
-             char shape_name[160];
-             snprintf(shape_name, sizeof(shape_name), "%s_rows2", fa_amd_name);
-             if (fa_vec_subw != 8) {
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12172,6 +12172,13 @@
+@@ -12172,6 +12172,18 @@
      // precedence over the head-128 wg32 split runs with a stride-ROWS*NWG*NG tail.
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
@@ -136,6 +149,11 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 +    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {2, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 +    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 32, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 +    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 32, {4, 1}, 3585, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++
++    // 0135 fix (0.2.7 R3): dk128 q8_0 K/V, 16 query rows (ne01 = 16 > 1, the DFlash draft
++    // verification shape), n_kv 3585 >= 3072, GQA {16/8}; the multi-row batch must NOT take the
++    // q8_0 _rows2 twin (the 0128/0129 G=4 branch needs ne01 == 1).
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {2, 1}, 3585, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 +
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
