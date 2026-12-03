@@ -1,0 +1,94 @@
+# 0144: softmax thread count on wave64
+#
+# What. ggml-metal-ops.cpp ggml_metal_op_soft_max: `nth` starts at the device SIMD width
+# (props_dev->simd_width; ctx->dev) instead of hard-coded 32. On wave64 (simd_width==64,
+# not disabled), when ne00/4 >= 8*nth (t27 shape: ne00%4==0; t27 attention SOFT_MAX at
+# 4096 rows x ne00 4096), nth grows to
+#   min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), want)
+# with want = ne00/32 rounded up to a multiple of simd_width (64). The existing
+# `nth*ne01*ne02*ne03 < 256` warmup loop is unchanged and runs first. Apple/32-lane
+# devices (simd_width==32) are byte-identical to today: nth starts at 32, no growth.
+# The kernel (kernel_soft_max / kernel_soft_max_4 in kernels/softmax.metal) and the
+# dispatch `ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1)`
+# are unchanged.
+#
+# Why. t27 (Qwen3-4B Q4_K_M, card 1, -fa 1 -ub 128 -b 128, XEON_FA_AMD=1, pp512 d0 vs
+# d3584): pp512 d0 92.62 vs d3584 67.02 t/s; KQ/KQV ~800 GFLOPS no selection lever; the
+# rest of the ~528 ms depth delta is V-transpose CONT (metal/0143) plus SOFT_MAX dispatching
+# nth=32 threads per row = half a wave64 at 4096 rows x ne00 4096 (~200 ms two-point
+# estimate, ticket 27; not measured per shape).
+#
+# Design / smem. kernel_soft_max reduces across threads in two stages
+# (kernels/softmax.metal):
+#   `float max_val = simd_max(lmax);`
+#   `if (tptg.x > sgptg) {`                    // tptg.x = threads per group, sgptg = lanes
+#   `    if (sgitg == 0) { buf[tiisg] = -INFINITY; }`   // clear one slot per lane of sg0
+#   `    threadgroup_barrier(mem_flags::mem_threadgroup);`
+#   `    if (tiisg == 0) { buf[sgitg] = max_val; }`     // one slot per simdgroup sgitg
+#   `    threadgroup_barrier(mem_flags::mem_threadgroup);`
+#   `    max_val = buf[tiisg]; max_val = simd_max(max_val);`
+# and identically for `sum` (`buf[tiisg]=0.0f`, `buf[sgitg]=sum`, `sum=simd_max`->simd_sum
+# `sum=simd_sum(sum)`). sgitg = simdgroup_index_in_threadgroup; tiisg = index in simdgroup
+# < sgptg; tptg.x > sgptg iff more than one simdgroup. buf[tiisg] indexes < sgptg (lane
+# width, 32 or 64); buf[sgitg] indexes < number of simdgroups = tptg.x/sgptg. With nth up
+# to 256, simdgroups up to 256/32=8 (32-lane) or 256/64=4 (64-lane). smem is NOT sized by
+# nth: ggml-metal-device.cpp ggml_metal_library_get_pipeline_soft_max returns
+#   `res.smem = (size_t) props->simd_width*sizeof(float);`   // comment: "Reduction buffer
+# sized by the real SIMD width so buf[tiisg] fits on wave64."
+# and ggml_metal_op_soft_max passes `ggml_metal_encoder_set_threadgroup_memory_size(enc,
+# smem, 0)`. No new sizing is needed: buf[] holds max(sgptg, #simdgroups) floats, both
+# <= simd_width here (tiisg < sgptg = simd_width; #simdgroups = nth/sgptg <= 4 on wave64
+# at nth<=256, <= 8 on 32-lane at nth=256, which the pre-existing path already reached).
+# The per-row loops `for (i00 = tpitg.x; i00 < ne00; i00 += tptg.x)` are tptg.x-generic.
+#
+# Opt-out. XEON_SOFTMAX_W64_NTH_DISABLE=1 read at dispatch time in ggml_metal_op_soft_max
+# (ggml-metal-ops.cpp): nth starts at 32 and no wave64 growth (old behavior). Only active
+# when simd_width==64 anyway; Apple/32-lane unaffected.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch. Advisor gate (ticket 27): test-backend-ops SOFT_MAX on
+# wave64 + pp512 d0/d3584 two reversed rounds, identical text, on the orchestrator.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 96228664b..146866f90 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2118,22 +2118,34 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
+         /*.max_bias    =*/ max_bias,
+         /*.m0          =*/ m0,
+         /*.m1          =*/ m1,
+         /*.n_head_log2 =*/ n_head_log2,
+     };
+ 
+     auto pipeline = ggml_metal_library_get_pipeline_soft_max(lib, op);
+ 
+-    int nth = 32; // SIMD width
++    // 0144: start at the device SIMD width instead of 32. On wave64 (AMD) a row of
++    // ne00/4 >= 8*nth elements leaves half of every 64-lane wave idle at nth=32
++    // (t27: SOFT_MAX at 4096 rows x ne00 4096, nth 32 = half a wave64); grow nth to
++    // min(256, max threads per threadgroup, ne00/32 rounded to a multiple of simd_width)
++    // so whole simdgroups cover the row. Apple/32-lane keeps nth starting at 32.
++    // Opt-out XEON_SOFTMAX_W64_NTH_DISABLE=1 (old 32 start).
++    const int simd_width = ggml_metal_device_get_props(ctx->dev)->simd_width;
++    const bool w64_nth = simd_width == 64 && XEON_ENV("XEON_SOFTMAX_W64_NTH_DISABLE") == nullptr;
++    int nth = w64_nth ? simd_width : 32; // SIMD width
+ 
+     if (ne00%4 == 0) {
+         while (nth < ne00/4 && nth*ne01*ne02*ne03 < 256) {
+             nth *= 2;
+         }
++        if (w64_nth && ne00/4 >= 8*nth) {
++            const int want = (ne00/32 + simd_width - 1)/simd_width*simd_width;
++            nth = std::min({256, (int) ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), want});
++        }
+     } else {
+         while (nth < ne00 && nth*ne01*ne02*ne03 < 256) {
+             nth *= 2;
+         }
+     }
+ 
+     const size_t smem = pipeline.smem;
+ 

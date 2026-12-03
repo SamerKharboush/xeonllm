@@ -1,0 +1,80 @@
+# 0142: Q6_K repack variant by shape when XEON_Q6K_REPACK_KERNEL is unset
+#
+# What. ggml-metal-device.cpp ggml_metal_library_get_pipeline_mul_mv, the Q6_K/Q4_K repacked
+# early branch (metal/0113; entered only when ggml_metal_repack_is_tensor(src0) && ne11 == 1
+# && simd_width == 64 && wave64_decode): when the env is UNSET and not Q4_K, pick variant 1
+# (kernel_mul_mv_q6_K_f32_rb_w64_v1, two rows per simdgroup) for ne01 (output rows) <= 512,
+# else variant 2 (kernel_mul_mv_q6_K_f32_rb_w64_v2, four rows per simdgroup). Q4_K keeps
+# variant 2 always. Setting XEON_Q6K_REPACK_KERNEL=1/2/3 forces that variant for every shape;
+# =2 restores the current default everywhere (opt-out). ne11 > 1 (prefill, DFlash verify 16)
+# never reaches this branch; unchanged. The kernel name is composed from the chosen variant
+# and res.nr0/res.nr1/res.nsg are set from the same variant, never patched afterwards.
+#
+# Why. t26 (metal/0114 XEON_MTL_OP_PROFILE=1, shipped 0.2.8 engine, card 1, 35B Q6_K app
+# launch, 66 tokens, 6 launches; Q6_K repacked tensors take this early branch; variant from
+# XEON_Q6K_REPACK_KERNEL 1/2/3, default 2), mean_us per call, default D / D' (noise) vs v1:
+#   [2048,32,1]     213.6/208.8 vs 190.1   (v1 wins)
+#   [2048,512,1]    244.0/249.2 vs 230.7   (v1 wins)
+#   [2048,8192,1]   315.5/308.7 vs 340.5   (v1 loses; keep v2)
+#   [4096,2048,1]   257.5/250.2 vs 269.2   (v1 loses; keep v2)
+#   [2048,248320,1] 3.41 ms vs 10.97 ms    (output head; v1 loses badly; keep v2)
+# v3 is worse on every shape; the canonical (non-repack) path loses everywhere. Decision rule
+# in ticket 26: a Q6_K n=1 shape class >= 8 ms/token AND an arm beats D by > 3x noise; the
+# [2048,32,1] class is ~12.2 ms/token serialised, [2048,512,1] ~23.3. ne01 <= 512 splits the
+# winners from the losers on this evidence. (Ticket note: profile text != normal text and
+# D != D'; timings read per pipeline name, each control changed it.)
+#
+# Design. One added condition in the existing variant computation:
+#   variant = is_q4k ? 2 : (kv == NULL ? (ne01 <= 512 ? 1 : 2) : atoi(kv));
+# everything downstream (base_rb name suffix _v1/_v2/_v3, rows, pipeline compile,
+# FC_MUL_MV function constants) keys off `variant`, so:
+#   - the pipeline name string is built from the chosen variant (never patched after the
+#     name is composed; the metal/0109 lesson: nr0 must match the kernel, not the other
+#     way around);
+#   - nr0/nsg follow the variant: variant 1 -> rows = 2, kernel _v1 (two src0 rows per
+#     simdgroup); variant 2 -> rows = 4, kernel _v2 (four rows per simdgroup); variant 3 ->
+#     rows = 8, kernel _v3 (eight rows per simdgroup); res.nr0 = rows, res.nr1 = 1,
+#     res.nsg = 1, res.smem = 0 in all cases; FC_MUL_MV + 1 set to 1 (nsg=1), + 5 to 64
+#     (nw=64), + 6/+7 true (a4/a8), + 8 false, and ne12/r2/r3 appended to the name.
+# `ne01` here is op->src[0]->ne[1], the output-row count; `ne11` is op->src[1]->ne[1] == 1.
+#
+# Opt-out. XEON_Q6K_REPACK_KERNEL=2 (force v2 everywhere) restores prior behavior;
+# XEON_Q6K_REPACK_KERNEL=1/3 force v1/v3; read at dispatch time via XEON_ENV in
+# ggml_metal_library_get_pipeline_mul_mv (ggml-metal-device.cpp). A set value outside
+# {1,3} (including empty -> atoi 0) keeps the pre-existing fallback: _v2 name, rows=4.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch. Advisor gate for promotion (ticket 26): MUL_MAT eval +
+# 2-round reversed tg A/B vs default on 35B Q6_K n=1, identical text, on the orchestrator.
+#
+# GPL. Same license as the surrounding llama.cpp sources (MIT); patch adds no new file.
+# SPDX-License-Identifier: MIT
+#
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index d470fb609..a601d11d0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1677,17 +1677,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     if (ggml_metal_repack_is_tensor(op->src[0]) && ne11 == 1 && simd_width == 64 &&
+         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->wave64_decode) {
+         const bool is_q4k = tsrc0 == GGML_TYPE_Q4_K;
+         const char * kv = XEON_ENV("XEON_Q6K_REPACK_KERNEL");
+         // Q4_K twin: the value-2 shape (uint4 quant loads, 8 lanes per block). nr0 follows the
+         // canonical V3=2 pick: 16 rows for a wide matrix, 4 for a small one (m=1024 was 1.8x
+         // slower at 16). Used for every n=1 repacked dispatch regardless of XEON_MV_Q4K_V2/V3.
+         const bool q4k_small = ne00 <= 2048 || ne01 <= 2048;
+-        const int variant = is_q4k ? 2 : (kv == NULL ? 2 : atoi(kv));
++        // Q6_K: v1 (two rows per simdgroup) wins the small n=1 decode shapes (t26: 190.1 vs
++        // 213.6/208.8 us at [2048,32,1], 230.7 vs 244.0/249.2 at [2048,512,1]) but loses the
++        // wide ones ([2048,8192,1] 340.5 vs 315.5) and the output head (10.97 vs 3.41 ms), so
++        // pick it by shape when the env is unset; =2 forces v2 for every shape (opt-out), =3 v3.
++        // This branch is n=1 only (ne11 == 1 above); prefill/DFlash-verify ne11 > 1 never gets here.
++        const int variant = is_q4k ? 2 : (kv == NULL ? (ne01 <= 512 ? 1 : 2) : atoi(kv));
+         const int rows = is_q4k ? (q4k_small ? 4 : 16) : (variant == 1 ? 2 : (variant == 3 ? 8 : 4));
+         const char * base_rb = is_q4k ? (q4k_small ? "kernel_mul_mv_q4_K_f32_rb_w64_r4" :
+                                                        "kernel_mul_mv_q4_K_f32_rb_w64") :
+                                (variant == 1 ? "kernel_mul_mv_q6_K_f32_rb_w64_v1" :
+                                (variant == 3 ? "kernel_mul_mv_q6_K_f32_rb_w64_v3" :
+                                                "kernel_mul_mv_q6_K_f32_rb_w64_v2"));
+         const int16_t ne12 = (int16_t) op->src[1]->ne[2];
+         const int16_t ne13 = (int16_t) op->src[1]->ne[3];
