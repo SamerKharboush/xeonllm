@@ -108,6 +108,17 @@ offloads() {
     return 1
 }
 
+# ticket 28: true (0) when the app's logged flags ask for a Dynamic MoE plan (--dynamic-moe on).
+# The app attaches no drafter to such a plan (Server.swift:463), so the draft arm is a SKIP.
+dynamic_moe_plan() {
+    local i
+    local -a v=("$@")
+    for ((i = 0; i < ${#v[@]}; i++)); do
+        [ "${v[$i]}" = --dynamic-moe ] && [ "${v[$((i+1))]}" = on ] && return 0
+    done
+    return 1
+}
+
 one_card=0
 for kv in "${ENVS[@]}"; do
     case "$kv" in
@@ -500,7 +511,18 @@ for model in "${MODELS[@]}"; do
             draft)
                 # the app's rule: the drafter is <stem>.dflash.gguf next to the model
                 draft="${model%.gguf}.dflash.gguf"
-                if [ -f "$draft" ]; then
+                # ticket 28: a Dynamic MoE plan gets no drafter. Detection (quoted): the app's
+                # logged args contain "--dynamic-moe on" (dynamic_moe_plan "${ARGS[@]}") AND the
+                # app log / stress launch shows a Dynamic MoE mode banner
+                #   grep -E 'Xeon Dynamic MoE: mode=' "$APPLOG"   (plan banner; Server.swift:463
+                #   `let draftAllowed = usesGPUs && (!usesAutoPlan || plannedMode == "full_gpu")`
+                #   keeps DFlash only on a full-GPU plan, so any Dynamic MoE mode = no drafter).
+                # The app logs `args:` at launch; ARGS was built from it (line 60). Full-GPU
+                # plans keep the draft arm unchanged.
+                if dynamic_moe_plan "${ARGS[@]}" && [ -n "$APPLOG" ] && [ -f "$APPLOG" ] \
+                        && grep -q 'Xeon Dynamic MoE: mode=' "$APPLOG"; then
+                    echo -e "$(basename "$model")\tdraft\t(all)\tSKIP\tthe app attaches no drafter to a Dynamic MoE plan (Server.swift:463); ticket 28\t0" >> "$TABLES/raw.tsv"
+                elif [ -f "$draft" ]; then
                     run_server "$model" "draft" -md "$draft" --spec-type draft-dflash \
                         -ngld "${DRAFT_NGLD:-99}" -ctkd q8_0 -ctvd q8_0 -lv 4 ${DRAFT_EXTRA:-}
                 else

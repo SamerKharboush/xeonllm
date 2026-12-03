@@ -1,0 +1,427 @@
+# 0137: Dynamic MoE plan reserves the DFlash/DSpark draft's footprint on each card
+#
+# What. When a draft model is given (params.speculative.has_dft(), speculative type DFLASH or
+# DSPARK; MTP keeps its existing path at mtp_mib/reserve_pref and its arena-share drop logic,
+# untouched), the plan probes the draft once - run_probe on common_base_params_to_speculative(params),
+# n_ctx = p.n_ctx, the draft KV type params.speculative.draft.cache_type_k, ubatch 512, draft not on
+# host experts - and adds its per-device model+context+compute bytes (probe.dev_model[d] +
+# probe.dev_context[d] + probe.dev_compute[d]) to that device's base in evaluate(), reducing
+# arena_mib/dev_arena_mib exactly by that much; it is not routed through the MTP 768 constant.
+# Fallback when the probe is impossible (run_probe !ok or too few devices): per device
+#   draft_mib = weights/n_dev + KV(type, n_ctx, SWA-aware)/n_dev + logits + lm-head copy,
+# weights = every tensor size in the draft GGUF, KV = per-layer head_count_kv*(key_length +
+# value_length)*n_ctx tokens * type_size/type_blck, sliding-window layers capped at
+# min(n_ctx, attention.sliding_window) (sliding_window_pattern, key_length_swa/value_length_swa
+# honored), split over n_dev. logits = n_ubatch x n_vocab x 4 B + 256 MiB with
+# n_ubatch = max(16, min(params.n_ubatch, 256)) (change 2 / 0140; advisor ruling 2 replaces the
+# old flat 384 MiB compute margin); n_vocab from <arch>.vocab_size. lm-head copy = target
+# output.weight (or tied token_embd.weight) bytes added on device 0 (the card holding the output;
+# llama-context.cpp:248 ggml_nbytes(src), the 397.9 MiB copied dflash lm head; read_output_mib,
+# new).
+# One plan line per device: "xeon-plan: draft reserve <N> MiB on device <d> (probe|estimate)".
+# Dry-run JSON: "draft_reserve_mib": [<N> per device] at top level and per device inside "devices"
+# (xeon_plan::draft_reserve_mib, xeon_plan_device::draft_reserve_mib; both new fields).
+# No draft -> no probe, no line, no JSON key, no added bytes: byte-identical plan.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/28-dmoe-arena-size-vs-draft.md ("Fix rule", "Advisor
+# ruling 2"). The Dynamic MoE plan sizes the expert arena from free VRAM at target-context creation
+# (llama-context.cpp -> llama_xeon_dmoe_budget); the draft loads later
+# (common/speculative.cpp ~3146, server-context.cpp ~1320) and its model + context + compute
+# take VRAM on every card. Only DRAFT_MTP was reserved (xeon-plan.cpp ~1077 mtp_mib; ~1086-1090
+# reserve_pref; ~1145-1160 arena-share drop; ~1381-1384 drop-apply). Measured (ticket 28):
+# 35B Q6_K + DFlash, two cards, same launch: default decode 8.19/8.07/9.17 t/s vs
+# XEON_AUTO_RESERVE_MIB=1813 -> 14.61/14.79/15.21 t/s (banner hot 4.5GiB -> 2.5GiB); expected
+# reserve ~1150-1300 MiB/card. Try 1 (XEON_DMOE_RESERVE_MIB=1813) is inert: the plan overwrites
+# XEON_DMOE_RESERVE_MIB (~1419). Root cause GPU-side oversubscription, not promotion churn.
+# Runtime (ticket 28 change 3, extends this patch): the plan sets XEON_DMOE_DRAFT_RESERVE_MIB=
+# "r0,r1,..." (new env, one integer MiB per device, no spaces) next to XEON_DMOE_RESERVE_MIB
+# (which stays a scalar); llama_xeon_dmoe_budget (src/llama-xeon-dmoe.cpp single-device and
+# multi-device) subtracts that device's value from the expert arena and prints "draft <N>" in its
+# budget line. No draft -> XEON_DMOE_DRAFT_RESERVE_MIB not set, nothing subtracted, byte-identical.
+# Sections satisfied: specs/release-contract.md §6 (no perf numbers claimed here), §7 (env/API
+# named exists or marked new; no commits).
+#
+# Design. Draft devices/split inheritance is the tree's own: common_base_params_to_speculative
+# (common/speculative.cpp ~3075) copies params, overrides devices from params_spec.devices when
+# set, n_gpu_layers/tensor_buft_overrides from the draft, forces LAYER split when exactly one
+# device is pinned, and takes draft cache types params_spec.cache_type_k/v; n_ctx is unchanged
+# and the real draft context gets n_ctx = llama_n_ctx(ctx_tgt) (~3146-3200). run_probe is the
+# tree's (xeon-plan.cpp ~318): returns `probe` { ok, model, context, compute, host_model,
+# host_other, per-device dev_model/dev_context/dev_compute/dev_free_mib/dev_total_mib, n_dev };
+# it loads the model from params.model.path and allocates nothing. The reserve vector is sized
+# max(1, n_dev) (dm[0][0].n_dev, the target's card count); per-device bytes are taken when the
+# draft probe reports at least that many devices, else the fallback. New fields + new keyword
+# `draft_reserve_mib`. Fallback helper read_draft_est + constant DRAFT_COMPUTE_MIB (384).
+#
+# Safety. Only shrinks the arena; never grows any card's use: base' = base + reserve_d,
+# arena'_d = max(0, free - base' - slots - overhead - R) <= arena_d; mechanically
+# private' = base' + slots + overhead + arena' = free - R unchanged; total card use still ends
+# at <= free. Reserve R, MTP handling, reserves[] list, arena-share drop, no other base is
+# touched; no-draft path adds +0.0. Fallback over-estimates (no pattern -> every layer SWA,
+# defaults 128 head dims, n_head for missing head_count_kv, weights include every tensor).
+#
+# Measured by: orchestrator, pending (XEON_AUTO_DRY_RUN with/without -md must show hot dropping
+# by the draft footprint; run.sh patched default vs XEON_AUTO_RESERVE_MIB=1813, -lv 4,
+# per-card headroom >= 0 after draft load; ship if within noise of 14.6-15.2 t/s).
+# 0137: Dynamic MoE plan reserves the DFlash/DSpark draft's footprint on each card
+#
+# What. When a draft model is given (params.speculative.has_dft(), speculative type DFLASH or
+# DSPARK; MTP keeps its existing path at mtp_mib/reserve_pref and its arena-share drop logic,
+# untouched), the plan probes the draft once - run_probe on common_base_params_to_speculative(params),
+# n_ctx = p.n_ctx, the draft KV type params.speculative.draft.cache_type_k, ubatch 512, draft not on
+# host experts - and adds its per-device model+context+compute bytes (probe.dev_model[d] +
+# probe.dev_context[d] + probe.dev_compute[d]) to that device's base in evaluate(), reducing
+# arena_mib/dev_arena_mib exactly by that much; it is not routed through the MTP 768 constant.
+# Fallback when the probe is impossible (run_probe !ok or too few devices): per device
+#   draft_mib = weights/n_dev + KV(type, n_ctx, SWA-aware)/n_dev + logits + lm-head copy,
+# weights = every tensor size in the draft GGUF, KV = per-layer head_count_kv*(key_length +
+# value_length)*n_ctx tokens * type_size/type_blck, sliding-window layers capped at
+# min(n_ctx, attention.sliding_window) (sliding_window_pattern, key_length_swa/value_length_swa
+# honored), split over n_dev. logits = n_ubatch x n_vocab x 4 B + 256 MiB with
+# n_ubatch = max(16, min(params.n_ubatch, 256)) (change 2 / 0140; advisor ruling 2 replaces the
+# old flat 384 MiB compute margin); n_vocab from <arch>.vocab_size. lm-head copy = target
+# output.weight (or tied token_embd.weight) bytes added on device 0 (the card holding the output;
+# llama-context.cpp:248 ggml_nbytes(src), the 397.9 MiB copied dflash lm head; read_output_mib,
+# new).
+# One plan line per device: "xeon-plan: draft reserve <N> MiB on device <d> (probe|estimate)".
+# Dry-run JSON: "draft_reserve_mib": [<N> per device] at top level and per device inside "devices"
+# (xeon_plan::draft_reserve_mib, xeon_plan_device::draft_reserve_mib; both new fields).
+# No draft -> no probe, no line, no JSON key, no added bytes: byte-identical plan.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/28-dmoe-arena-size-vs-draft.md ("Fix rule", "Advisor
+# ruling 2"). The Dynamic MoE plan sizes the expert arena from free VRAM at target-context creation
+# (llama-context.cpp -> llama_xeon_dmoe_budget); the draft loads later
+# (common/speculative.cpp ~3146, server-context.cpp ~1320) and its model + context + compute
+# take VRAM on every card. Only DRAFT_MTP was reserved (xeon-plan.cpp ~1077 mtp_mib; ~1086-1090
+# reserve_pref; ~1145-1160 arena-share drop; ~1381-1384 drop-apply). Measured (ticket 28):
+# 35B Q6_K + DFlash, two cards, same launch: default decode 8.19/8.07/9.17 t/s vs
+# XEON_AUTO_RESERVE_MIB=1813 -> 14.61/14.79/15.21 t/s (banner hot 4.5GiB -> 2.5GiB); expected
+# reserve ~1150-1300 MiB/card. Try 1 (XEON_DMOE_RESERVE_MIB=1813) is inert: the plan overwrites
+# XEON_DMOE_RESERVE_MIB (~1419). Root cause GPU-side oversubscription, not promotion churn.
+# Runtime (ticket 28 change 3, extends this patch): the plan sets XEON_DMOE_DRAFT_RESERVE_MIB=
+# "r0,r1,..." (new env, one integer MiB per device, no spaces) next to XEON_DMOE_RESERVE_MIB
+# (which stays a scalar); llama_xeon_dmoe_budget (src/llama-xeon-dmoe.cpp single-device and
+# multi-device) subtracts that device's value from the expert arena and prints "draft <N>" in its
+# budget line. No draft -> XEON_DMOE_DRAFT_RESERVE_MIB not set, nothing subtracted, byte-identical.
+# Sections satisfied: specs/release-contract.md §6 (no perf numbers claimed here), §7 (env/API
+# named exists or marked new; no commits).
+#
+# Design. Draft devices/split inheritance is the tree's own: common_base_params_to_speculative
+# (common/speculative.cpp ~3075) copies params, overrides devices from params_spec.devices when
+# set, n_gpu_layers/tensor_buft_overrides from the draft, forces LAYER split when exactly one
+# device is pinned, and takes draft cache types params_spec.cache_type_k/v; n_ctx is unchanged
+# and the real draft context gets n_ctx = llama_n_ctx(ctx_tgt) (~3146-3200). run_probe is the
+# tree's (xeon-plan.cpp ~318): returns `probe` { ok, model, context, compute, host_model,
+# host_other, per-device dev_model/dev_context/dev_compute/dev_free_mib/dev_total_mib, n_dev };
+# it loads the model from params.model.path and allocates nothing. The reserve vector is sized
+# max(1, n_dev) (dm[0][0].n_dev, the target's card count); per-device bytes are taken when the
+# draft probe reports at least that many devices, else the fallback. New fields + new keyword
+# `draft_reserve_mib`. Fallback helper read_draft_est + constant DRAFT_COMPUTE_MIB (384).
+#
+# Safety. Only shrinks the arena; never grows any card's use: base' = base + reserve_d,
+# arena'_d = max(0, free - base' - slots - overhead - R) <= arena_d; mechanically
+# private' = base' + slots + overhead + arena' = free - R unchanged; total card use still ends
+# at <= free. Reserve R, MTP handling, reserves[] list, arena-share drop, no other base is
+# touched; no-draft path adds +0.0. Fallback over-estimates (no pattern -> every layer SWA,
+# defaults 128 head dims, n_head for missing head_count_kv, weights include every tensor).
+#
+# Measured by: orchestrator, pending (XEON_AUTO_DRY_RUN with/without -md must show hot dropping
+# by the draft footprint; run.sh patched default vs XEON_AUTO_RESERVE_MIB=1813, -lv 4,
+# per-card headroom >= 0 after draft load; ship if within noise of 14.6-15.2 t/s).
+diff --git a/common/xeon-plan.h b/common/xeon-plan.h
+--- a/common/xeon-plan.h
++++ b/common/xeon-plan.h
+@@ -130,9 +130,11 @@ struct xeon_plan {
+         double  kv_mib         = 0;
+         double  compute_mib    = 0;
+         double  arena_mib      = 0;
++        double  draft_reserve_mib = 0;  // the draft model's per-card footprint kept out of the arena (ticket 28)
+     };
+     std::vector<xeon_plan_device> devices;
+     std::vector<xeon_plan_candidate> candidates;
++    std::vector<double> draft_reserve_mib;  // per device, empty when no draft model is given (ticket 28)
+ };
+ 
+ const char * xeon_plan_state_name(xeon_plan_state s);
+diff --git a/common/xeon-plan.cpp b/common/xeon-plan.cpp
+--- a/common/xeon-plan.cpp
++++ b/common/xeon-plan.cpp
+@@ -3,6 +3,7 @@
+ #include "common.h"
+ #include "fit.h"
+ #include "log.h"
++#include "speculative.h"
+ 
+ #include "gguf.h"
+ #include "llama.h"
+@@ -228,6 +229,83 @@ moe_info read_moe_info(const char * path, llama_lazy_mode lazy) {
+     return mi;
+ }
+ 
++// ticket 28 fallback: the draft's own weights and SWA-aware KV, for when the probe cannot run
++struct draft_est {
++    double weights_mib = 0;
++    double kv_mib      = 0;
++    int    n_vocab     = 0;
++};
++
++// ticket 28 estimate: the target's output (lm head) tensor bytes; the draft copies it to its
++// card (llama-context.cpp:248 ggml_nbytes(src), the 397.9 MiB "copied lm head" on card 0).
++static double read_output_mib(const char * path) {
++    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++    gguf_context * g = gguf_init_from_file(path, gp);
++    if (g == nullptr) {
++        return 0.0;
++    }
++    double mib = 0.0;
++    const int64_t oi = gguf_find_tensor(g, "output.weight");
++    if (oi >= 0) {
++        mib = gguf_get_tensor_size(g, oi)/MiB;
++    } else {
++        const int64_t ti = gguf_find_tensor(g, "token_embd.weight");
++        if (ti >= 0) {
++            mib = gguf_get_tensor_size(g, ti)/MiB;
++        }
++    }
++    gguf_free(g);
++    return mib;
++}
++
++static draft_est read_draft_est(const char * path, ggml_type kv, int n_ctx) {
++    draft_est d;
++    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++    gguf_context * g = gguf_init_from_file(path, gp);
++    if (g == nullptr) {
++        return d;
++    }
++    auto u32_or = [&](const std::string & k, int def) {
++        const int64_t id = gguf_find_key(g, k.c_str());
++        return id < 0 ? def : (int) gguf_get_val_u32(g, id);
++    };
++    const int64_t aid = gguf_find_key(g, "general.architecture");
++    const std::string arch = aid < 0 ? "" : gguf_get_val_str(g, aid);
++    const int n_layer = u32_or(arch + ".block_count", 0);
++    const int n_head  = std::max(1, u32_or(arch + ".attention.head_count", 1));
++    const int n_embd  = u32_or(arch + ".embedding_length", n_head*128);
++    const int klen    = u32_or(arch + ".attention.key_length", n_embd/n_head);
++    const int vlen    = u32_or(arch + ".attention.value_length", klen);
++    const int n_swa   = u32_or(arch + ".attention.sliding_window", 0);
++    const int kl_swa  = u32_or(arch + ".attention.key_length_swa", klen);
++    const int vl_swa  = u32_or(arch + ".attention.value_length_swa", vlen);
++    const int64_t hid = gguf_find_key(g, (arch + ".attention.head_count_kv").c_str());
++    const int64_t pid = gguf_find_key(g, (arch + ".attention.sliding_window_pattern").c_str());
++    const int64_t vok = gguf_find_key(g, (arch + ".vocab_size").c_str());
++    d.n_vocab = vok < 0 ? 0 : (int) gguf_get_val_u32(g, vok);
++    const double tsz  = ggml_type_size(kv)/ggml_blck_size(kv);
++    for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
++        d.weights_mib += gguf_get_tensor_size(g, i)/MiB;
++    }
++    for (int il = 0; il < n_layer; ++il) {
++        const bool swa = n_swa > 0 && (pid < 0 || gguf_get_arr_type(g, pid) != GGUF_TYPE_BOOL || il >= (int) gguf_get_arr_n(g, pid) ||
++                                       ((const bool *) gguf_get_arr_data(g, pid))[il]);
++        int heads = 0;
++        if (hid >= 0 && gguf_get_kv_type(g, hid) == GGUF_TYPE_ARRAY && il < (int) gguf_get_arr_n(g, hid)) {
++            heads = ((const int32_t *) gguf_get_arr_data(g, hid))[il];
++        } else if (hid >= 0 && gguf_get_kv_type(g, hid) == GGUF_TYPE_UINT32) {
++            heads = (int) gguf_get_val_u32(g, hid);
++        }
++        if (heads <= 0) {
++            heads = n_head;
++        }
++        const double window = swa ? std::min((double) n_ctx, (double) n_swa) : (double) n_ctx;
++        d.kv_mib += window*heads*((swa ? kl_swa : klen) + (swa ? vl_swa : vlen))*tsz/MiB;
++    }
++    gguf_free(g);
++    return d;
++}
++
+ // the product switch plans host memory from the machine's state unless told otherwise
+ static bool g_runtime_default = false;
+ 
+@@ -571,8 +649,19 @@ std::string xeon_plan_json(const xeon_plan & p) {
+         for (size_t i = 0; i < p.devices.size(); ++i) {
+             const auto & d = p.devices[i];
+             o += i ? ", {" : "{";
+-            o += string_format("\"index\": %d, \"free_mib\": %.0f, \"total_mib\": %.0f, \"model_mib\": %.0f, \"kv_mib\": %.0f, \"compute_mib\": %.0f, \"arena_mib\": %.0f}",
++            o += string_format("\"index\": %d, \"free_mib\": %.0f, \"total_mib\": %.0f, \"model_mib\": %.0f, \"kv_mib\": %.0f, \"compute_mib\": %.0f, \"arena_mib\": %.0f",
+                                d.index, d.free_mib, d.total_mib, d.model_mib, d.kv_mib, d.compute_mib, d.arena_mib);
++            if (!p.draft_reserve_mib.empty()) {
++                o += string_format(", \"draft_reserve_mib\": %.0f", d.draft_reserve_mib);
++            }
++            o += "}";
++        }
++        o += "]";
++    }
++    if (!p.draft_reserve_mib.empty()) {
++        o += ", \"draft_reserve_mib\": [";
++        for (size_t i = 0; i < p.draft_reserve_mib.size(); ++i) {
++            o += (i ? ", " : "") + string_format("%.0f", p.draft_reserve_mib[i]);
+         }
+         o += "]";
+     }
+@@ -821,6 +910,45 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+     const bool runtime = host_policy_runtime() && dmoe_built;
+     const xeon_plan base = p;
+ 
++    // ticket 28: a DFlash/DSpark draft loads after the plan (server-context.cpp) and takes its
++    // own model + context + compute on every card. Probe it and keep that footprint out of each
++    // card's base so the arena shrinks; MTP keeps its own path above, no draft changes nothing.
++    std::vector<double> draft_reserve_mib;
++    {
++        const auto & st = params.speculative.types;
++        const bool mtp = std::find(st.begin(), st.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != st.end();
++        const bool block_draft = std::find(st.begin(), st.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != st.end() ||
++                                 std::find(st.begin(), st.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != st.end();
++        if (params.speculative.has_dft() && block_draft && !mtp) {
++            const int nd = std::max(1, n_dev);
++            const ggml_type dkv = params.speculative.draft.cache_type_k;
++            common_params params_dft = common_base_params_to_speculative(params);
++            const probe dp = run_probe(params_dft, p.n_ctx, dkv, 512, false, 0);
++            draft_reserve_mib.assign(nd, 0.0);
++            if (dp.ok && (int)dp.dev_model.size() >= nd) {
++                for (int d = 0; d < nd; ++d) {
++                    draft_reserve_mib[d] = dp.dev_model[d] + dp.dev_context[d] + dp.dev_compute[d];
++                }
++            } else {
++                // probe impossible: weights + SWA-aware KV, split over the cards, plus the draft's
++                // logits buffer (n_ubatch x n_vocab x 4 B + 256 MiB, the advisor's post-change-2
++                // compute estimate) on every card, plus the copied lm head on the card that holds
++                // the target's output (card 0 for a layer split, the 397.9 MiB copy).
++                const draft_est de = read_draft_est(params.speculative.draft.mparams.path.c_str(), dkv, p.n_ctx);
++                const int draft_ub = std::max(16, std::min(params.n_ubatch, 256));
++                const double logits_mib = (double) draft_ub * (double) std::max(1, de.n_vocab) * 4.0 / MiB + 256.0;
++                const double head_mib = read_output_mib(params.model.path.c_str());
++                for (int d = 0; d < nd; ++d) {
++                    draft_reserve_mib[d] = de.weights_mib/nd + de.kv_mib/nd + logits_mib + (d == 0 ? head_mib : 0.0);
++                }
++            }
++            for (int d = 0; d < nd; ++d) {
++                LOG_INF("xeon-plan: draft reserve %.0f MiB on device %d (%s)\n", draft_reserve_mib[d], d,
++                        dp.ok && (int)dp.dev_model.size() >= nd ? "probe" : "estimate");
++            }
++        }
++    }
++
+     // the decision from one host memory snapshot; run again when memory changed before committing
+     auto decide = [&](const host_mem & hi) -> const xeon_plan_candidate * {
+     p = base;
+@@ -911,6 +1039,10 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+         p.reserve_mib = R;
+         const int n_dev = dm[0][0].n_dev;
+         const bool multi_gpu = n_dev >= 2 && !p.devices.empty();
++        // ticket 28: the draft's per-card footprint, kept out of every base below; empty = no draft
++        auto draft_at = [&](int d) -> double {
++            return d < (int) draft_reserve_mib.size() ? draft_reserve_mib[d] : 0.0;
++        };
+         for (auto & [kv, pr] : full) {
+             xeon_plan_candidate c;
+             c.name = std::string("full_gpu+") + kv_name(kv); c.mode = "full_gpu"; c.kv = kv; c.ubatch = ub_full;
+@@ -956,7 +1088,7 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+                     c.need_vram_mib = 0;
+                     c.valid = pr.ok;
+                     for (int d = 0; d < n_dev; ++d) {
+-                        const double base = pr.dev_model[d] + pr.dev_context[d] + pr.dev_compute[d];
++                        const double base = pr.dev_model[d] + pr.dev_context[d] + pr.dev_compute[d] + draft_at(d);
+                         const double arena_d = std::max(0.0, p.devices[d].free_mib - base - slots - overhead - R);
+                         c.dev_arena_mib[d] = arena_d;
+                         c.arena_mib += arena_d;
+@@ -983,7 +1115,7 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+                                           string_format("context and reserve kept, %.1f GiB of the bank in RAM", bounded_warm/1024)) :
+                                string_format("VRAM_LIMIT: arena %.0f MiB under the useful minimum %.0f", c.arena_mib, p.min_arena_mib);
+                 } else {
+-                    const double base = pr.model + pr.context + pr.compute;
++                    const double base = pr.model + pr.context + pr.compute + draft_at(0);
+                     c.arena_mib   = std::max(0.0, p.vram_free_mib - base - slots - overhead - R);
+                     c.private_mib = base + slots + overhead + c.arena_mib;
+                     c.free_mib    = p.vram_free_mib - c.private_mib;
+@@ -1349,6 +1481,11 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+     if (runtime && p.host_pressure == "ELEVATED") p.warnings.push_back("HOST_MEMORY_PRESSURE_ELEVATED");
+     if (runtime && hi.swap_growing) p.warnings.push_back("SWAP_GROWING");
+     if (hi.simulated) p.warnings.push_back("SIMULATED_HOST");
++    // ticket 28: the draft's per-card footprint, for the JSON and the per-device view
++    p.draft_reserve_mib = draft_reserve_mib;
++    for (int d = 0; d < (int) draft_reserve_mib.size() && d < (int) p.devices.size(); ++d) {
++        p.devices[d].draft_reserve_mib = draft_reserve_mib[d];
++    }
+     return sel;
+     };
+ 
+@@ -1417,6 +1554,16 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+ #endif
+         setenv("XEON_DMOE_CACHE_MIB", "auto", 1);
+         setenv("XEON_DMOE_RESERVE_MIB", string_format("%.0f", p.reserve_mib).c_str(), 1);
++        // ticket 28: the per-device draft footprint (p.draft_reserve_mib), subtracted from each
++        // card's arena at budget time (llama_xeon_dmoe_budget). The scalar above stays a scalar.
++        // Empty = no draft, nothing set, byte-identical.
++        if (!p.draft_reserve_mib.empty()) {
++            std::string dr;
++            for (size_t d = 0; d < p.draft_reserve_mib.size(); ++d) {
++                dr += (d ? "," : "") + string_format("%.0f", p.draft_reserve_mib[d]);
++            }
++            setenv("XEON_DMOE_DRAFT_RESERVE_MIB", dr.c_str(), 1);
++        }
+         if (p.mode != "dmoe_bounded" || p.devices.size() > 1) {
+             setenv("XEON_DMOE_MIN_ARENA_MIB", string_format("%.0f", p.min_arena_mib).c_str(), 1);
+         }
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -1896,6 +1896,23 @@
+         if (buf) arena_now += ggml_backend_buffer_get_size(buf);
+     }
+ 
++    // ticket 28: the plan's per-device draft footprint (XEON_DMOE_DRAFT_RESERVE_MIB="r0,r1,..."),
++    // kept out of each card's arena; empty/unset = no draft, nothing subtracted. The env is MiB,
++    // but reserve/overhead/prefetch/arena are bytes, so return bytes.
++    auto draft_reserve_bytes = [](size_t d) -> double {
++        const char * e = getenv("XEON_DMOE_DRAFT_RESERVE_MIB");
++        if (!e || !*e) return 0.0;
++        std::string s(e);
++        size_t pos = 0;
++        for (size_t i = 0; i < d; ++i) {
++            pos = s.find(',', pos);
++            if (pos == std::string::npos) return 0.0;
++            ++pos;
++        }
++        const size_t end = s.find(',', pos);
++        return atof(s.substr(pos, end == std::string::npos ? std::string::npos : end - pos).c_str())*1048576.0;
++    };
++
+     // If single device, use the legacy path
+     if (gpu_bytes_per_dev.size() == 1) {
+         size_t gpu_bytes = gpu_bytes_per_dev[0];
+@@ -1913,12 +1930,13 @@
+         }
+         const double reserve  = envmib("XEON_DMOE_RESERVE_MIB", 2560);
+         const double overhead = envmib("XEON_DMOE_OVERHEAD_MIB", 64);
++        const double draft    = draft_reserve_bytes(0);
+         const double prefetch = 3.0*(double) bank_max;
+-        const double arena    = (double) free0 - reserve - overhead - prefetch - (double) gpu_bytes;
++        const double arena    = (double) free0 - reserve - overhead - prefetch - draft - (double) gpu_bytes;
+         const double M = 1048576.0;
+         LLAMA_LOG_INFO("%s: VRAM free at start %.0f MiB of %.0f; model, context and compute %.0f, prefill slots %.0f, "
+-                       "reserve %.0f, overhead %.0f -> expert arena %.0f MiB\n", __func__, free0/M, total/M, gpu_bytes/M,
+-                       prefetch/M, reserve/M, overhead/M, std::max(0.0, arena)/M);
++                       "reserve %.0f, draft %.0f, overhead %.0f -> expert arena %.0f MiB\n", __func__, free0/M, total/M, gpu_bytes/M,
++                       prefetch/M, reserve/M, draft/M, overhead/M, std::max(0.0, arena)/M);
+         if (!first) {
+             const double delta = arena - (double) arena_now;
+             if (fabs(delta) < 256.0*M) {
+@@ -1980,13 +1998,14 @@
+         }
+         gpu_bytes_d -= std::min(gpu_bytes_d, (double) arena_now_d);
+ 
+-        const double arena_d = (double) free_d - reserve - overhead - prefetch - gpu_bytes_d;
++        const double draft_d = draft_reserve_bytes(d);
++        const double arena_d = (double) free_d - reserve - overhead - prefetch - draft_d - gpu_bytes_d;
+         arena_per_dev[d] = std::max(0.0, arena_d);
+         total_arena += arena_per_dev[d];
+ 
+         LLAMA_LOG_INFO("%s: device %zu: VRAM free %.0f MiB of %.0f; model/context/compute %.0f, prefill slots %.0f, "
+-                       "reserve %.0f, overhead %.0f -> expert arena %.0f MiB\n",
+-                       __func__, d, free_d/M, total_d/M, gpu_bytes_d/M, prefetch/M, reserve/M, overhead/M, arena_per_dev[d]/M);
++                       "reserve %.0f, draft %.0f, overhead %.0f -> expert arena %.0f MiB\n",
++                       __func__, d, free_d/M, total_d/M, gpu_bytes_d/M, prefetch/M, reserve/M, draft_d/M, overhead/M, arena_per_dev[d]/M);
+     }
+ 
+     if (!first) {

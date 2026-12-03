@@ -1,0 +1,51 @@
+# 0140: a block draft (DFLASH/DSPARK) caps its own n_ubatch so the logits buffer stays small
+#
+# What. In common_base_params_to_speculative (common/speculative.cpp), inside the existing
+# has_block_draft arm (DFLASH or DSPARK; quoted below), after the per-seq n_outputs_max setup,
+# the draft's ubatch is capped: result.n_ubatch = max(16, min(params.n_ubatch, 256)) and
+# result.n_batch = max(result.n_ubatch, min(params.n_batch, 256)). 16 is the block_size floor
+# (the dflash default from speculative.cpp:1050; the trained value is only read later from the
+# draft GGUF metadata, not available here). The n_batch line keeps the n_batch >= n_ubatch
+# context invariant. No block draft -> the arm is skipped, result = params, byte-identical.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/28-dmoe-arena-size-vs-draft.md, "Advisor ruling 2":
+# the draft inherits the target's n_ubatch (result = params, ~3079), so with the Dynamic MoE
+# default ub 1024 (moe/0138) the draft logits reserve is n_ubatch x n_vocab x 4 B =
+# 1024 x 248320 x 4 = 970 MiB on the draft's card (card 0 also holds the copied lm head). The
+# injection loop chunks the verify rows by llama_n_ubatch(ctx_dft) (speculative.cpp:1204,
+# :1219 `for (offset = 0; offset < n_rows; offset += n_ubatch)`), so a smaller draft ubatch
+# bounds both the logits buffer and the per-chunk verify work.
+#
+# Design. The has_block_draft condition (quoted): std::any_of over params.speculative.types
+# matching COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH or COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
+# (speculative.cpp:3115-3119). The n_batch >= n_ubatch invariant (quoted):
+# llama-context.cpp:359 `cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ?
+# params.n_batch : params.n_ubatch);`. 256 is the cap; 16 the floor.
+#
+# Safety. Only the block-draft arm changes; MTP and no-draft paths are untouched. Lowering the
+# draft ubatch cannot violate n_batch >= n_ubatch (the n_batch line enforces it). No new env, no
+# new API.
+#
+# Measured by: orchestrator, pending (draft decode with the 35B Q6_K + dflash at n_ctx 32768
+# must hold >= the pre-change t/s and the card-0 draft reserve must drop from ~2731 MiB toward
+# the estimate; XEON_AUTO_DRY_RUN draft_reserve_mib per device reflects the smaller logits term).
+#
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3124,6 +3124,15 @@ common_params common_base_params_to_speculative(const common_params & params) {
+         if (params_spec.backend_sampling) {
+             result.n_outputs_max_per_seq = per_seq;
+         }
++        // ticket 28: a block draft inherits the target's n_ubatch (result = params), so its logits
++        // reserve is n_ubatch x n_vocab x 4 B (advisor ruling 2: 1024 x 248320 x 4 = 970 MiB). Cap
++        // the draft ubatch at 256 (floor block_size, the dflash default from speculative.cpp:1050)
++        // so the injection loop (speculative.cpp:1219, chunks by llama_n_ubatch(ctx_dft)) and the
++        // logits buffer stay small. n_batch >= n_ubatch is the context invariant
++        // (llama-context.cpp:359 cparams.n_ubatch = std::min(cparams.n_batch, ...)).
++        const int32_t block_size_floor = 16;
++        result.n_ubatch = std::max(block_size_floor, std::min(params.n_ubatch, 256));
++        result.n_batch  = std::max(result.n_ubatch, std::min(params.n_batch, 256));
+     }
+ 
+     return result;
