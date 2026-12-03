@@ -1,0 +1,117 @@
+# 0136: XEON_AUTO_UB pins a Dynamic MoE plan's ubatch for measurement
+#
+# What. A new env XEON_AUTO_UB=512|1024|2048. When it is set and the plan is a Dynamic MoE
+# plan (sel->mode == "dmoe", PLAN_FULL_HOST_DMOE or PLAN_BOUNDED_DMOE), the plan takes that
+# ubatch candidate instead of pick_ub's choice, but only if the candidate is valid under the
+# plan's own checks for the chosen KV type. Otherwise it prints one loud line
+# "xeon-plan: XEON_AUTO_UB=<v> refused: <reason>" and keeps the default choice. Any other
+# value warns ("ignored: expected 512, 1024 or 2048") and is ignored. The banner shows
+# "ub=<n>(override)" and the dry-run JSON carries "ub_override": true. Unset: byte-identical
+# selection (the block is skipped, no candidate is consulted).
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/25-dmoe-prefill-ubatch.md. The 35B Q6_K prompt rate
+# is bound by expert bytes uploaded per prompt token (evidence/06b: 4x505-token prompts 66-76
+# t/s, "prefill bank uploads 47.68 GiB", upload gpu 12824.8 ms, waiting for ids 21102.4 ms;
+# evidence/12/RESULT.md:60-63 expQ4_K 76.5 -> 85.8). 0.2.6 R3 35B single card: 4984-token
+# prompt 90.67 t/s, 10849-token 53.74 t/s. Plan banner ub=512 (35B), 1024 (flint); pick_ub
+# (common/xeon-plan.cpp:1055, from moe/0020) uses a modelled "10% of bank" rule; 2048 only on
+# high dispersion. The orchestrator must MEASURE ub 512/1024/2048 for MoE prefill, not model it.
+#
+# Design. pick_ub (common/xeon-plan.cpp:1055) judges the three candidates ubs[3] = {512,1024,
+# 2048} (line 773) by a modelled cost, "a tenth of the bank, and never more than a tenth of the
+# arena itself": const double cost = std::min(0.10*mi.bank_mib, 0.10*a); 2048 only when high
+# dispersion, 1024 only when p.n_ctx <= 32768. The override runs once, after the reserve pass
+# loop, on the selected candidate: find("dmoe", sel->kv, want) returns the candidate the
+# evaluate() pass already built and judged for that KV type at that ub; if c->valid it replaces
+# sel, so params.n_ubatch = p.ubatch = sel->ubatch (line 1367) and params.n_batch =
+# max(params.n_batch, p.ubatch) (line 1368) carry the measured ub. A new field
+# xeon_plan.ub_override (xeon-plan.h) drives the banner suffix and the JSON field; the JSON
+# "ubatch" and banner "ub=" already print p.ubatch, so they show the ub actually used. The 10%
+# rule is untouched: the measurement decides, a later patch retunes pick_ub.
+#
+# Safety. The override can only pick a candidate the plan already validated, so vram stays
+# within the plan's budget. Single-card dmoe candidate (common/xeon-plan.cpp, evaluate()):
+#     const double base = pr.model + pr.context + pr.compute;
+#     c.arena_mib   = std::max(0.0, p.vram_free_mib - base - slots - overhead - R);
+#     c.need_vram_mib = base + slots + overhead + p.min_arena_mib + R;
+#     c.valid  = pr.ok && host_reason.empty() && c.arena_mib >= p.min_arena_mib;
+# with slots = 3.0*mi.max_tensor_mib (prefill uploads), overhead = XEON_DMOE_OVERHEAD_MIB
+# (64), R the reserve: a candidate is valid only when weights + KV + compute + prefill slots +
+# overhead + reserve leave an arena of at least min_arena_mib, i.e. the reserve R is kept and
+# the arena never drops below the useful minimum. A refused value leaves the default choice, so
+# the plan's budget is never exceeded. Batch command buffers stay bounded by metal/0081: each
+# batch buffer's GPU time is held under cb_target_ms from the measured cost per token x node
+# ("from the measured cost per token x node, take as many buffers as keep each under
+# cb_target_ms"), capped at GGML_METAL_MAX_COMMAND_BUFFERS 64, so a larger ub only splits the
+# batch into more, shorter buffers, never a longer one.
+#
+# Measured by: the orchestrator, pending (one launch per arm, card 1, app launch,
+# XEON_DMOE_STATS=1, ~3900-token prompt + 64 decode; the control is live only if the banner
+# ub= AND uploaded-GiB per prompt token change; banner vram <= 5.0 GiB).
+diff --git a/common/xeon-plan.cpp b/common/xeon-plan.cpp
+index 01a33bf..f72f07e 100644
+--- a/common/xeon-plan.cpp
++++ b/common/xeon-plan.cpp
+@@ -537,6 +537,7 @@ std::string xeon_plan_json(const xeon_plan & p) {
+     o += ", \"fallback\": " + jstr(p.fallback);
+     o += ", \"kv\": " + jstr(kv_name(p.kv));
+     o += string_format(", \"n_ctx\": %d, \"ubatch\": %d, \"ncmoe\": %d", p.n_ctx, p.ubatch, p.ncmoe);
++    o += string_format(", \"ub_override\": %s", p.ub_override ? "true" : "false");
+     o += string_format(", \"reserve_mib\": %.0f, \"arena_mib\": %.0f, \"min_arena_mib\": %.0f", p.reserve_mib, p.arena_mib, p.min_arena_mib);
+     o += string_format(", \"projected_private_mib\": %.0f, \"projected_free_mib\": %.0f", p.private_mib, p.free_mib);
+     o += string_format(", \"vram_total_mib\": %.0f, \"vram_free_mib\": %.0f", p.vram_total_mib, p.vram_free_mib);
+@@ -611,10 +612,11 @@ static void plan_log(const xeon_plan & p) {
+                 p.code.c_str(), p.primary_reason.c_str(), limits.c_str(), p.required_host_mib/1024, p.available_host_mib/1024,
+                 p.required_vram_mib/1024, p.available_vram_mib/1024);
+     } else {
+-        LOG_INF("Xeon Dynamic MoE: mode=%s reason=%s%s%s rss=%.1fGiB vram=%.1fGiB warm=%.1fGiB hot=%.1fGiB coverage=%.2f %s ctx=%d kv=%s ub=%d%s\n",
++        LOG_INF("Xeon Dynamic MoE: mode=%s reason=%s%s%s rss=%.1fGiB vram=%.1fGiB warm=%.1fGiB hot=%.1fGiB coverage=%.2f %s ctx=%d kv=%s ub=%d%s%s\n",
+                 p.code.c_str(), p.primary_reason.c_str(), warn.empty() ? "" : " warnings=", warn.c_str(), p.projected_rss_mib/1024,
+                 p.private_mib/1024, p.warm_mib/1024, p.arena_mib/1024, p.coverage, p.coverage_state.c_str(), p.n_ctx, kv_name(p.kv), p.ubatch,
+-                p.ncmoe > 0 ? string_format(" ncmoe=%d", p.ncmoe).c_str() : "");
++                p.ncmoe > 0 ? string_format(" ncmoe=%d", p.ncmoe).c_str() : "",
++                p.ub_override ? "(override)" : "");
+     }
+ }
+ 
+@@ -1187,6 +1189,28 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+     }
+     }
+ 
++    // ticket 25: XEON_AUTO_UB pins the ubatch of a Dynamic MoE plan to 512/1024/2048 so the
++    // orchestrator can measure prefill at each. The override can only take a dmoe candidate the
++    // plan already validated for the chosen KV type (fit, compute memory, coverage, host budget);
++    // anything else is refused loudly and the default pick_ub choice stands. Unset: byte-identical.
++    if (sel != nullptr && sel->mode == "dmoe") {
++        if (const char * ub_env = getenv("XEON_AUTO_UB")) {
++            const int want = atoi(ub_env);
++            if (want == 512 || want == 1024 || want == 2048) {
++                xeon_plan_candidate * c = find("dmoe", sel->kv, want);
++                if (c != nullptr && c->valid) {
++                    sel = c;
++                    p.ub_override = true;
++                } else {
++                    LOG_WRN("xeon-plan: XEON_AUTO_UB=%d refused: %s\n", want,
++                            c == nullptr ? "no candidate for this KV type" : c->reason.c_str());
++                }
++            } else {
++                LOG_WRN("xeon-plan: XEON_AUTO_UB=%s ignored: expected 512, 1024 or 2048\n", ub_env);
++            }
++        }
++    }
++
+     if (sel == nullptr) {
+         p.state  = XEON_PLAN_UNSUPPORTED;
+         p.mode   = "none";
+diff --git a/common/xeon-plan.h b/common/xeon-plan.h
+index a390824..816db8d 100644
+--- a/common/xeon-plan.h
++++ b/common/xeon-plan.h
+@@ -75,6 +75,7 @@ struct xeon_plan {
+     std::string fallback;           // why a preferred mode was not used
+     ggml_type   kv     = GGML_TYPE_F16;
+     int         ubatch = 512;
++    bool        ub_override = false;  // XEON_AUTO_UB replaced pick_ub's choice for a Dynamic MoE plan (ticket 25)
+     int         n_ctx  = 0;
+     int         ncmoe  = 0;
+     double      reserve_mib        = 0;

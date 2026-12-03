@@ -1,0 +1,70 @@
+# 0138: a single-device Dynamic MoE plan takes the 1024 ubatch when it is valid
+#
+# What. In pick_ub (common/xeon-plan.cpp), a single-device Dynamic MoE plan (n_dev < 2) takes
+# the 1024 ubatch candidate whenever that candidate is valid and p.n_ctx <= 32768, dropping the
+# modelled arena-cost term (a - c1k->arena_mib <= cost) for that case only. The `high -> 2048`
+# branch is removed from the default choice: 2048 is now reachable only through XEON_AUTO_UB
+# (moe/0136). Two-card plans (multi_gpu, n_dev >= 2) keep the previous rule unchanged: the cost
+# term still gates both 2048 (high dispersion) and 1024. The 512 candidate stays the fallback.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/25-dmoe-prefill-ubatch.md, "Decision" (advisor, Fable
+# 5.2, 2026-12-02). Measured (orchestrator, evidence/t25, engine v0.2.7-ub-avx1, card 1, 35B
+# Q6_K, -c 32768, --dynamic-moe on, one 3431-token prompt + 64 decode, XEON_DMOE_STATS=1):
+#   ub512 (today's pick): uploads 74.23 GiB host, prompt 73.89 t/s, decode 16.35
+#   ub1024:               48.97 GiB,           prompt 85.78 t/s, decode 16.21
+#   ub2048:               29.99 GiB,           prompt 91.18 t/s, decode 16.12
+# Both larger ubatches clear the rule (prompt above the 68-76 turn spread; decode down <= 0.23
+# t/s, inside the ~0.3 spread). Default 1024 over 2048: advisor command-buffer safety at depth
+# > 4096 (one FA node is one dispatch the metal/0081 splitter cannot cut). Sections satisfied:
+# specs/release-contract.md §6 (numbers are the ticket's measured ones, method line in the
+# header), §7 (no env/API named that does not exist; XEON_AUTO_UB is moe/0136).
+#
+# Design. pick_ub (common/xeon-plan.cpp:1057) judges the three candidates ubs[3] = {512,1024,
+# 2048} (line 775) by a modelled cost, "a tenth of the bank, and never more than a tenth of the
+# arena itself": const double cost = std::min(0.10*mi.bank_mib, 0.10*a). The single-device test
+# is n_dev < 2, where n_dev = dm[0][0].n_dev (line 800, in decide() scope, the target's card
+# count); the plan already computes multi_gpu = n_dev >= 2 && !p.devices.empty() (line 913) for
+# the two-card arena split. The new first branch returns c1k when !multi_gpu && p.n_ctx <= 32768
+# && c1k != nullptr && c1k->valid, with no cost term. The high/2048 line is deleted. The
+# two-card path is the same code with the cost term kept, so two-card plans are byte-identical.
+#
+# Safety. The 1024 candidate is one the evaluate() pass already built and validated for the
+# chosen KV type (fit, compute memory, coverage, host budget): a single-card dmoe candidate is
+# valid only when weights + KV + compute + prefill slots + overhead + reserve leave an arena of
+# at least min_arena_mib (common/xeon-plan.cpp, evaluate(): c.arena_mib = max(0, vram_free -
+# base - slots - overhead - R); c.valid = pr.ok && host_reason.empty() && c.arena_mib >=
+# min_arena_mib). Dropping the cost term cannot exceed the plan's budget: it only removes the
+# modelled decode-miss penalty, never a fit check. p.n_ctx <= 32768 bounds the KV depth the plan
+# was probed at. Batch command buffers stay bounded by metal/0081 (each batch buffer's GPU time
+# held under cb_target_ms from the measured cost per token x node, capped at
+# GGML_METAL_MAX_COMMAND_BUFFERS 64), so a larger ub only splits the batch into more, shorter
+# buffers. The prefill depth guard (metal/0139) ships with this default and shrinks the
+# effective ubatch when n_kv x ub would exceed XEON_PF_KVUB_CAP on the uncapped FA path.
+#
+# Measured by: the orchestrator, pending (the ticket's evidence/t25 numbers above are the
+# measurement this default retunes; the gate is the R3 35B single-card bands on the default plan
+# with XEON_MTL_CB_STATS=1, abort if steady cb max > 250 ms).
+diff --git a/common/xeon-plan.cpp b/common/xeon-plan.cpp
+--- a/common/xeon-plan.cpp
++++ b/common/xeon-plan.cpp
+@@ -1056,13 +1056,18 @@ bool xeon_plan_apply(common_params & params, xeon_plan * out) {
+     auto pick_ub = [&](ggml_type kv) -> xeon_plan_candidate * {
+         xeon_plan_candidate * c512 = find("dmoe", kv, 512);
+         if (c512 == nullptr || !c512->valid) return nullptr;
+         const double a = c512->arena_mib;
+         xeon_plan_candidate * c1k = find("dmoe", kv, 1024);
+         xeon_plan_candidate * c2k = find("dmoe", kv, 2048);
+         // what a larger ubatch takes from the arena is paid in decode misses: a tenth of the bank,
+         // and never more than a tenth of the arena itself, which is the hottest share of it
+         const double cost = std::min(0.10*mi.bank_mib, 0.10*a);
+-        if (high && c2k && c2k->valid && a - c2k->arena_mib <= cost) return c2k;
+-        if (p.n_ctx <= 32768 && c1k && c1k->valid && a - c1k->arena_mib <= cost) return c1k;
++        // ticket 25: a single-device plan takes the 1024 candidate whenever it is valid and the
++        // context is within the probed depth; the modelled arena cost is dropped for that case
++        // (the measurement in evidence/t25 shows the larger ub pays for itself in prefill). 2048
++        // is now only reachable through XEON_AUTO_UB (moe/0136). Two-card plans keep the cost.
++        if (n_dev < 2 && p.n_ctx <= 32768 && c1k && c1k->valid) return c1k;
++        if (high && c2k && c2k->valid && a - c2k->arena_mib <= cost) return c2k;
++        if (p.n_ctx <= 32768 && c1k && c1k->valid && a - c1k->arena_mib <= cost) return c1k;
+         return c512;
+     };

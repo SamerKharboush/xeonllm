@@ -1,0 +1,164 @@
+# 0139: prefill depth guard shrinks the ubatch so the KQ stays under the decomposed cap
+#
+# What. Two guards in llama_context::decode (src/llama-context.cpp), just before
+# memory->init_batch, both only when the batch has more than 32 tokens (prefill, not decode
+# or a DFlash/MTP verify batch). (1) Uncapped path (head_dim NOT 64/128): XEON_PF_KVUB_CAP
+# (default 4194304 = 4M; 0 disables) bounds n_kv_proj x ub, ub = clamp(floor(cap/n_kv_proj)
+# down to a multiple of 32, 256, cparams.n_ubatch). (2) Capped decomposed path (head_dim 64
+# or 128): the same cap the graph uses for its decomposed-vs-FA decision, XEON_FA_PF_DECOMP_
+# MAX_MB (default 256 MiB; the graph uses 512 MiB for batches <= 128 tokens, src/llama-graph.cpp
+# decomposed_kq_bytes_ok:2959), bounds ub x n_kv_proj x n_head x 4, ub = floor(cap/per_tok)
+# down to a multiple of 32, floor 32, never above cparams.n_ubatch. n_kv_proj is the same
+# conservative projection in both (min(n_ctx, pad256(max over the batch's tokens of
+# memory seq_pos_max(seq) + 1 + balloc n_tokens)), no sliding-window reduction). n_head is the
+# max over attention layers of hparams.n_head(il) (src/llama-hparams.cpp:50, per-layer head
+# count). Logs once per distinct value: "llama_context: prefill depth guard (decomposed KQ):
+# ubatch <old> -> <new> at n_kv <n>" (rule 2) or "llama_context: prefill depth guard: ubatch
+# <old> -> <new> at n_kv <n>" (rule 1).
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/29-flint-prefill-long-command-buffer.md (safety): a
+# 3353-token flint prompt (head_dim 128, 32 heads, plan ub 1024) made one 365 ms command
+# buffer. The op profile found a single FLASH_ATTN_EXT node at ~334 ms: the graph keeps the
+# decomposed path only while q->ne[1]*k->ne[1]*q->ne[2]*4 <= cap (llama-graph.cpp:2959, the
+# same cap rule 2 reads); at ub 1024 x n_kv 3584 x 32 x 4 = 448 MiB the KQ exceeded 256 MiB
+# and fell to the tile kernel, whose buffer grows with depth. ub 512 gave 224 MiB, stayed
+# decomposed, and the cb max dropped to 60.1 ms. The earlier graph-slicing approach (dropped
+# model/0141) is abandoned: the reserve graph is built at the full context (n_kv 32768), so
+# slicing would need ~70 slices/layer; the reserve graph then overflowed ctx0 (dev5: flint
+# ggml.c:1879 GGML_ASSERT(obj_new) failed, 35B PLAN_UNSUPPORTED (VRAM_LIMIT)). Shrinking the
+# ubatch needs no graph transform. Ticket 25's guard (rule 1) stays for the uncapped head
+# sizes. Sections satisfied: specs/release-contract.md §6 (no perf numbers claimed here), §7
+# (XEON_PF_KVUB_CAP and XEON_FA_PF_DECOMP_MAX_MB exist).
+#
+# Design. The guard sits one level above the memory backends, in llama_context::decode, so
+# every memory type gets it. The tree's own call is
+#     mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+# (src/llama-context.cpp, in the retry loop after memory_update(false)); the guard computes
+# n_ubatch_eff once and passes it there instead. n_kv is projected without a backend: for every
+# token in the batch (balloc->get_batch(), llama_batch.seq_id[i][j]) take
+# llama_memory_t::seq_pos_max(seq) + 1 (src/llama-memory.h:117), max over tokens, plus
+# balloc->get_n_tokens(), padded up to a multiple of 256 (GGML_PAD, the same 256 floor
+# llama_kv_cache::get_n_kv uses: n_pad_cur = max(n_pad, 256)), capped at cparams.n_ctx. The
+# head_dim gate is the model's: max over attention layers of model.hparams.n_embd_head_k(il)
+# (llama-hparams.cpp:140, full vs SWA per layer) in {64,128} selects rule 2; otherwise rule 1.
+# Rule 2's per_tok = n_kv_proj x n_head_max x 4; ub = min(n_ubatch, cap/per_tok) & ~31, floor
+# 32. The cap is read the same way the graph reads it (XEON_FA_PF_DECOMP_MAX_MB, else 256 MiB),
+# so the guard and the graph agree. Only the plain path is changed; the iSWA and hybrid
+# backends (llama-kv-cache-iswa.cpp, llama-memory-hybrid.cpp, llama-memory-hybrid-idx.cpp,
+# llama-memory-hybrid-iswa.cpp, llama-kv-cache-dsa.cpp, llama-kv-cache-dsa-iswa.cpp,
+# llama-kv-cache-dsv4.cpp, llama-kv-cache-msa.cpp) form their ubatches inside their own
+# init_batch and are reached through this same decode call, so they inherit the effective
+# ubatch.
+#
+# Safety. Graph reserve and compute buffers are sized for cparams.n_ubatch, so a smaller ubatch
+# fits them: sched_reserve() takes n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch)
+# (src/llama-context.cpp:782) and reserves the worst-case graph for that, and llama_decode has
+# no n_tokens % n_ubatch requirement (the GGML_ASSERT(n_batch % n_ubatch == 0) at
+# src/llama-context.cpp:3975 is in train(), not decode). Dynamic MoE prefill slots are sized
+# for the largest host bank, not the ubatch: "the bank uploads of prefill take three slots the
+# size of the largest host bank" (src/llama-xeon-dmoe.cpp:1907, prefetch = 3.0*bank_max), so
+# a smaller ubatch only uploads fewer tokens per slot, never more. n_kv_proj is conservative
+# (no SWA reduction, pad up), so the real n_kv x ub is at most the projection. The 256 floor
+# (rule 1) / 32 floor (rule 2) keeps the ubatch above the tiny-batch path; the cap/n_ubatch
+# clamp never grows the ubatch. Decode and verify batches (<= 32 tokens) skip the guard
+# entirely. The shrunk ubatch keeps the graph decomposed (gate llama-graph.cpp:3070:
+# metal_simd_width == "64" && decomposed_kq_bytes_ok; amd_prefill_fa_blocked at :3028 is the
+# wave64 block that sends 64/128 to this capped path), so no tile FA node remains.
+#
+# Measured by: orchestrator, pending (the R3 35B single-card bands on the default plan with
+# XEON_MTL_CB_STATS=1; abort if steady cb max > 250 ms; no new deep-prefill test beyond the gate).
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1810,10 +2147,90 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // handle any pending shifts/copies
+     memory_update(false);
+ 
++    // ticket 25/29 (metal/0139): prefill depth guard. metal/0085 and metal/0090 route head_dim
++    // 64/128 to the capped decomposed path (llama-graph.cpp: (q->ne[0] == 64 || q->ne[0] == 128)
++    // -> amd_prefill_fa_blocked, then decomposed_kq_bytes_ok, src/llama-graph.cpp:2959). Every
++    // other head_dim uses the flash-attention tile kernel, whose command buffer grows with
++    // n_kv x n_tokens. Shrink the effective ubatch so the KQ stays inside the cap. One level up
++    // from memory->init_batch so every memory type (plain, iSWA, hybrid, dsa, dsv4, msa) gets it.
++    uint32_t n_ubatch_eff = cparams.n_ubatch;
++    {
++        static const uint32_t pf_cap = []() {
++            const char * e = getenv("XEON_PF_KVUB_CAP");
++            const long long v = e ? atoll(e) : 4194304LL;
++            return v > 0 ? (uint32_t) v : 0;
++        }();
++        uint32_t head_k_max = 0;
++        uint32_t n_head_max = 0;
++        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
++            head_k_max = std::max(head_k_max, model.hparams.n_embd_head_k(il));
++            n_head_max = std::max(n_head_max, model.hparams.n_head(il));
++        }
++        // the decomposed route is only taken for head_dim 64/128 on the 64-lane path
++        // (amd_prefill_fa_blocked), and its KQ must fit the same cap (llama-graph.cpp:3070).
++        const bool pf_decomposed = head_k_max == 64 || head_k_max == 128;
++        // ticket 29 root cause: one FLASH_ATTN_EXT tile node (flint, 32 heads, head_dim 128)
++        // held the decomposed graph only while ub x n_kv x n_head x 4 <= 256 MiB (the same cap
++        // decomposed_kq_bytes_ok applies to the graph); at ub 1024 the 448 MiB KQ fell back to
++        // the tile kernel and one node took ~334 ms. Shrink the effective ubatch so
++        // ub x n_kv_proj x n_head x 4 <= cap (rounded down to 32, floor 32, never above
++        // n_ubatch); with the KQ under the cap the decomposed route stays and no tile FA node
++        // remains (ub 512 gave 60.1 ms).
++        static const int64_t pf_decomp_cap = []() {
++            const char * e = getenv("XEON_FA_PF_DECOMP_MAX_MB");
++            const long long v = e ? atoll(e) : 256LL;
++            return v > 0 ? v * 1024 * 1024 : 256LL * 1024 * 1024;
++        }();
++        if (balloc->get_n_tokens() > 32) {
++            llama_pos used_max = 0;
++            const llama_batch & batch = balloc->get_batch();
++            for (uint32_t i = 0; i < batch.n_tokens; ++i) {
++                for (int32_t j = 0; j < batch.n_seq_id[i]; ++j) {
++                    used_max = std::max(used_max, memory->seq_pos_max(batch.seq_id[i][j]) + 1);
++                }
++            }
++            uint32_t n_kv_proj = (uint32_t) used_max + balloc->get_n_tokens();
++            n_kv_proj = std::min(cparams.n_ctx, GGML_PAD(n_kv_proj, 256));
++            uint32_t ub = 0;
++            if (pf_decomposed) {
++                const uint64_t per_tok = (uint64_t) n_kv_proj * (uint64_t) std::max(1u, n_head_max) * 4u;
++                const uint64_t ub_cap = per_tok > 0 ? (uint64_t) pf_decomp_cap / per_tok : cparams.n_ubatch;
++                ub = (uint32_t) std::min<uint64_t>(cparams.n_ubatch, ub_cap);
++                ub &= ~31u;
++                if (ub < 32) {
++                    ub = 32;
++                }
++                if (ub > cparams.n_ubatch) {
++                    ub = cparams.n_ubatch;
++                }
++            } else if (pf_cap != 0) {
++                ub = (pf_cap / std::max(1u, n_kv_proj)) & ~31u;
++                if (ub < 256) {
++                    ub = 256;
++                }
++                if (ub > cparams.n_ubatch) {
++                    ub = cparams.n_ubatch;
++                }
++            }
++            if (ub != 0 && ub != n_ubatch_eff) {
++                static uint32_t logged = 0;
++                if (logged != ub) {
++                    logged = ub;
++                    if (pf_decomposed) {
++                        LLAMA_LOG_INFO("%s: prefill depth guard (decomposed KQ): ubatch %u -> %u at n_kv %u\n", __func__, cparams.n_ubatch, ub, n_kv_proj);
++                    } else {
++                        LLAMA_LOG_INFO("%s: prefill depth guard: ubatch %u -> %u at n_kv %u\n", __func__, cparams.n_ubatch, ub, n_kv_proj);
++                    }
++                }
++                n_ubatch_eff = ub;
++            }
++        }
++    }
++
+     llama_memory_context_ptr mctx;
+ 
+     while (true) {
+-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
++        mctx = memory->init_batch(*balloc, n_ubatch_eff, output_all);
+         if (!mctx) {
+             return -2;
+         }
