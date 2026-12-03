@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.8] - 2026-12-03
+
+A safety-and-prefill release for the 64-lane FirePro D700 (wave64) cards: the prefill depth guard shrinks the prefill batch so a long flint prompt no longer runs one GPU command buffer of about a third of a second, a single-card Dynamic MoE plan takes a prefill batch of 1024 when it is valid, and a DFlash draft forced onto a Dynamic MoE plan is reserved per card with its batch capped at 256 rows. The llama.cpp series is 151 patches on the pin `d81235049`; the new ones are `moe/0136`, `moe/0137`, `moe/0138`, `model/0139` and `model/0140`.
+
+### Changed
+
+- **A single-card Dynamic MoE plan takes a prefill batch of 1024 when it is valid, and `XEON_AUTO_UB=512|1024|2048` selects a validated candidate** (ticket 25): 35B Q6_K, card 1, one 3431-token prompt, host uploads 74.23 -> 48.97 GiB and prompt 73.89 -> 85.78 t/s (ub 512 against 1024; method in the release notes). Decode differences are inside the run-to-run spread and are not published as a cost. Flint already used 1024.
+- **The other defaults are unchanged since 0.2.7** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack, FA two-rows, the 0128 G=4, the f16 KV cache); R2 confirms each still takes effect.
+
+### Fixed
+
+- **A long prompt could run one prefill GPU command buffer of about a third of a second on flint** (ticket 29, safety): once the decomposed attention outgrew its 256 MiB cap the flash-attention node fell to the tile kernel, one dispatch of about 334 ms. The prefill depth guard now shrinks the prefill batch so attention stays on the decomposed, splittable path (head 64/128) and caps kv x batch for the other heads. 0.2.6 and 0.2.7 have this exposure on long flint prompts; 0.2.8 removes it. Flint 334.9 -> 97.7 ms largest prefill buffer, 35B 98.4 ms (method in the release notes); on the shipped engine flint 97.8 ms and the 35B 98.8 ms.
+- **A DFlash draft forced onto a Dynamic MoE plan oversubscribed card 0** (ticket 28, CLI/forced only): the arena was sized before the draft loaded, and the draft reserved 1024 rows of logits (2052.92 MiB on card 0). The plan now reserves the draft per card and the draft batch is capped at 256: 35B + draft, both cards, decode 8.19/8.07/9.17 -> 15.11/14.05/14.85 t/s (method in the release notes). The app never attaches a draft to a Dynamic MoE plan, so app users are not affected; the release stress gate no longer forces that arm (it reports SKIP).
+
+### Known issues
+
+F3 does not help on a tensor split. The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. A rare silent server exit right after Metal init was seen twice on the 35B Q6_K; the app now logs the cause and retries once (ticket 21 stays on watch). After about a day of heavy GPU work the two cards can insert stray tokens into two-card answers (ticket 31, machine state, both engines); a cold power-off clears it. The `MCPStdioTransportTests` race remains.
+
 ## [0.2.7] - 2026-12-02
 
 A decode-and-app release for the 64-lane FirePro D700 (wave64) cards: with a q8_0 KV cache (opt-in) the head-128 flash-attention decode takes the four-way split at a KV length of 3072 or more, the app's DFlash "Auto" stays off when a MoE's experts run on the host, and the engine log records the launch memory and exit reason and retries a silent startup exit once. The llama.cpp series is 146 patches on the pin `d81235049`; the new one is `metal/0135`.
