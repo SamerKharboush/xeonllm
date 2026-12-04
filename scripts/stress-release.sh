@@ -157,7 +157,23 @@ PY
 
 DRIVER="$OUT/drive_cells.py"
 cat > "$DRIVER" <<'PY'
-import json, sys, threading, http.client, time
+import json, os, re, sys, threading, http.client, time
+
+# Ticket 31: the stress prompts are English-only, so these markers in an answer mean a corrupt
+# decode (a long '0' run, or a character from another script) and the cell must FAIL, not PASS.
+# Set STRESS_CORRUPT_CHECK=0 to disable the scan (default on).
+CORRUPT_MARKERS = (
+    (re.compile(r"0{8,}"), "0-run"),
+    (re.compile("[\u0400-\u04ff\u0e00-\u0e7f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]"), "foreign-script"),
+)
+
+def corrupt(text):
+    # (marker, offset) of the first hit, or None
+    for rx, marker in CORRUPT_MARKERS:
+        m = rx.search(text)
+        if m:
+            return marker, m.start()
+    return None
 
 HOST, PORT, MODEL, OUT, PARALLEL = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])
 RUN = sys.argv[6]  # <model stem>-<label>, names this run's answer files
@@ -214,8 +230,15 @@ def cell(name, payload, want_tool=False):
             add(name, "FAIL", f"empty answer (prompt {ptok}, completion {ctok})", ptok)
             return None
         # the full greedy text, reasoning first, so a thinking model is compared on all of it
-        answers.append((name, (msg.get("reasoning_content") or "") + "\n--\n" + (msg.get("content") or "")))
+        full = (msg.get("reasoning_content") or "") + "\n--\n" + (msg.get("content") or "")
+        # kept even when corrupt, so the text is there for diagnosis and the end-of-model scan
+        answers.append((name, full))
         save()
+        if os.environ.get("STRESS_CORRUPT_CHECK", "1") != "0":
+            hit = corrupt(full)
+            if hit:
+                add(name, "FAIL", f"corrupt: {hit[0]} at offset {hit[1]}", ptok)
+                return None
         add(name, "PASS", f"prompt_tokens={ptok} completion_tokens={ctok} {time.time()-t0:.1f}s", ptok)
         return js
     except Exception as e:
@@ -492,6 +515,42 @@ if prev:
 PY
 }
 
+# --- corruption scan of one mode's answers (ticket 31), reported not gated -----------------
+corruption_scan() {
+    local stem="$1"
+    python3 - "$OUT" "$stem" ${MODES:-tensor layer ngl0} <<'PY' > "$TABLES/corruption.tsv"
+import json, os, re, sys
+# Ticket 31: the stress prompts are English-only, so a '0' run or a character from another
+# script in an answer means a corrupt decode. STRESS_CORRUPT_CHECK=0 disables (default on).
+CORRUPT_MARKERS = (
+    (re.compile(r"0{8,}"), "0-run"),
+    (re.compile("[\u0400-\u04ff\u0e00-\u0e7f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]"), "foreign-script"),
+)
+def corrupt(text):
+    for rx, marker in CORRUPT_MARKERS:
+        m = rx.search(text)
+        if m:
+            return marker, m.start()
+    return None
+
+out, stem, modes = sys.argv[1], sys.argv[2], sys.argv[3:]
+cells = hits = 0
+for mode in modes:
+    p = f"{out}/{stem}-{mode}.answers.json"
+    if not os.path.exists(p):
+        continue
+    for cell, text in json.load(open(p)).items():
+        cells += 1
+        if os.environ.get("STRESS_CORRUPT_CHECK", "1") != "0" and corrupt(text):
+            hits += 1
+print(f"cells={cells} hits={hits}")
+PY
+    local n; n="$(cat "$TABLES/corruption.tsv")"
+    local hits="${n##*hits=}" cells="${n%% *}"; cells="${cells#cells=}"
+    echo -e "$stem\tcorruption-scan\t(all)\t$([ "$hits" = 0 ] && echo PASS || echo FAIL)\tcells=$cells hits=$hits\t0" >> "$TABLES/raw.tsv"
+    echo "corruption scan ($stem): cells=$cells hits=$hits"
+}
+
 # --- the matrix ---------------------------------------------------------------------------
 : > "$TABLES/raw.tsv"
 HEADER=$'\tmodel\tsplit\tcell\tverdict\tdetail\tprompt_tokens'
@@ -499,6 +558,7 @@ echo -e "model\tsplit\tcell\tverdict\tdetail\tprompt_tokens" > "$TABLES/stress.t
 
 for model in "${MODELS[@]}"; do
     [ -f "$model" ] || { echo "missing model: $model" >&2; continue; }
+    local stem; stem="$(basename "$model" .gguf)"
     for mode in ${MODES:-tensor layer ngl0}; do
         case "$mode" in
             tensor) run_server "$model" "tensor" ;;
@@ -531,7 +591,8 @@ for model in "${MODELS[@]}"; do
             *)      echo "unknown mode: $mode" >&2 ;;
         esac
     done
-    compare_to_ngl0 "$(basename "$model" .gguf)"
+    compare_to_ngl0 "$stem"
+    corruption_scan "$stem"
 done
 
 cat "$TABLES/raw.tsv" >> "$TABLES/stress.tsv"
