@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.9] - 2026-12-04
+
+A speed release for the 64-lane FirePro D700 (wave64) cards: dense prefill at depth takes a 64x64 tiled transpose kernel for the transposed V copy and gives soft_max a full wave64, and the Q6_K repack decode picks the two-row v1 kernel for n=1 shapes with at most 512 output rows and keeps v2 elsewhere. The llama.cpp series is 154 patches on the pin `d81235049`; the new ones are `metal/0142`, `metal/0143` and `metal/0144`.
+
+### Changed
+
+- **Dense prefill at depth takes a tiled transpose copy and a full-wave64 softmax** (ticket 27): Qwen3-4B Q4_K_M, card 1, `llama-bench -ngl 99 -fa 1 -ub 128 -b 128 -p 512 -n 0 -d 3584`, alternating, 2 rounds: default 71.189/71.188 t/s against 67.009/66.989 with both opt-outs, largest command buffer 76.4/74.3 ms (method in the release notes). The transpose copy carries the depth gain; the softmax change is within a small margin. Text byte-identical with and without (Qwen3-4B, 256 tokens dev; R2 shipped check). Opt-outs `XEON_CPY_TRANSPOSE_DISABLE=1`, `XEON_SOFTMAX_W64_NTH_DISABLE=1`.
+- **The Q6_K repack decode picks v1 for small n=1 shapes** (ticket 26): `metal/0142` picks the two-row v1 kernel for decode mat-vecs with at most 512 output rows and keeps v2 elsewhere, including the 248320-row output head (v1 10.97 ms against default 3.41 ms). Profile per call `[2048,32,1]`: v1 190.1 us against default 213.6/208.8 us; 35B Q6_K app launch, 128 tokens decode 18.53/18.61 t/s against 18.17/18.11 with `XEON_Q6K_REPACK_KERNEL=2` (method in the release notes). R2 confirmed the shipped selection.
+- **The other defaults are unchanged since 0.2.8** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack, FA two-rows, the 0128 G=4, the f16 KV cache); R2 confirms each still takes effect (proofs14: flint 97.6 ms and the 35B 98.2 ms largest prefill buffer).
+
+### Fixed
+
+Nothing new this release; the series carries no fix in 0.2.9.
+
+### Known issues
+
+F3 does not help on a tensor split. The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. A rare silent server exit right after Metal init was seen twice on the 35B Q6_K; the app now logs the cause and retries once (ticket 21 stays on watch). Two-card answers can intermittently fill with stray tokens or zeros (ticket 31, open; 0.2.8's "cold power-off clears it" was wrong, and the stress gate now fails such answers). The `MCPStdioTransportTests` race remains.
+
 ## [0.2.8] - 2026-12-03
 
 A safety-and-prefill release for the 64-lane FirePro D700 (wave64) cards: the prefill depth guard shrinks the prefill batch so a long flint prompt no longer runs one GPU command buffer of about a third of a second, a single-card Dynamic MoE plan takes a prefill batch of 1024 when it is valid, and a DFlash draft forced onto a Dynamic MoE plan is reserved per card with its batch capped at 256 rows. The llama.cpp series is 151 patches on the pin `d81235049`; the new ones are `moe/0136`, `moe/0137`, `moe/0138`, `model/0139` and `model/0140`.
