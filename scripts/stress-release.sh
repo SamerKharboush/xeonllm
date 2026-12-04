@@ -551,6 +551,15 @@ PY
     echo "corruption scan ($stem): cells=$cells hits=$hits"
 }
 
+# --- XEON_GUARD scan of one model's server logs (ticket 31), gated ------------------------
+guard_scan() {
+    local stem="$1"
+    local n
+    n="$(cat "$OUT/$stem"-*.server.log 2>/dev/null | grep -c "XEON_GUARD")"
+    echo -e "$stem\tguard-lines\t(all)\t$([ "$n" -gt 0 ] && echo FAIL || echo PASS)\tguard lines ($stem): $n\t0" >> "$TABLES/raw.tsv"
+    echo "guard lines ($stem): $n"
+}
+
 # --- the matrix ---------------------------------------------------------------------------
 : > "$TABLES/raw.tsv"
 HEADER=$'\tmodel\tsplit\tcell\tverdict\tdetail\tprompt_tokens'
@@ -593,6 +602,7 @@ for model in "${MODELS[@]}"; do
     done
     compare_to_ngl0 "$stem"
     corruption_scan "$stem"
+    guard_scan "$stem"
 done
 
 cat "$TABLES/raw.tsv" >> "$TABLES/stress.tsv"

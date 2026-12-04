@@ -1,0 +1,285 @@
+# 0145: the collectives get their own host staging block on an xdev link
+#
+# What. ggml-metal-context.m: struct ggml_metal_xdev_link gains host_x, cap_x,
+# wrap_x_src, wrap_x_dst and ggml_metal_xdev_link_reserve_x(), which mirrors
+# ggml_metal_xdev_link_reserve() exactly (same allocation kind, same page
+# alignment, same newBufferWithBytesNoCopy wrap creation) but waits only
+# ev_x_done(seq_x) before any resize. ggml_metal_exchange_reduce,
+# ggml_metal_allreduce_oneshot, ggml_metal_xdev_prepare and the fb_residual
+# state now write/read the link's own block (wrap_x_src/wrap_x_dst) instead of
+# the copy path's wrap_src/wrap_dst; the block is freed next to wrap_src.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md,
+# Comment 2026-12-04 plan (advisor), item (a): "Real latent race found by code
+# read: copy path (ggml_metal_cpy_xdev_events) and collective (exchange_reduce)
+# share a link's host staging block at offset 0 with independent ordering; one
+# prefill graph mixes them. Fix: mgpu/0145 own staging for collectives (opt-out
+# XEON_MGPU_SHARED_STAGING=1). Not proven to be the '0000' cause." The copy path
+# (~ggml-metal-context.m:2540-2550) waits ev_done(seq-1) and blits into
+# link->wrap_src at offset 0; the collective (~4180-4245) waits only
+# ev_x_done(bp_seq) and writes link_out->wrap_src at offset 0. ggml-metal.cpp
+# ~1285 picks the path by row count, so one prefill graph mixes them (>=32-row
+# collectives -> copy path; the last layer's n_outputs rows -> exchange). Card 1
+# can publish into link 1->0 before card 0's held copy-in blit ran.
+#
+# Design. Host RAM only, no VRAM: the new block is the same page-aligned host
+# allocation with the same StorageModeShared wraps as wrap_src, so the GPU never
+# reads a host buffer in a way the existing code does not already do. The
+# opt-out keeps the old single shared block (reserve_x aliases wrap_src/wrap_dst
+# and cap_x tracks cap). One stderr line at first use: "xeon-mgpu: collective
+# staging own block (cap N)" or "... shared (opt-out)".
+#
+# Opt-out. XEON_MGPU_SHARED_STAGING=1 read once at link creation
+# (ggml_metal_xdev_link_get); the collectives reuse the copy path's block.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch (the orchestrator runs the R3 tensor cells).
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -347,6 +347,13 @@
+         void *               host;
+         size_t               cap;
+         id<MTLBuffer>        wrap_src, wrap_dst;
++        // 0145: the collectives get their own host staging block. The copy path
++        // (ggml_metal_cpy_xdev_events) orders on ev_done(seq) and the exchange
++        // (ggml_metal_exchange_reduce) on ev_x_done(seq_x); sharing one block let a
++        // partner publish into it before the copy-in blit that held it ran.
++        void *               host_x;
++        size_t               cap_x;
++        id<MTLBuffer>        wrap_x_src, wrap_x_dst;
+         // Retaining the source keeps its cached remote view valid.
+         id<MTLBuffer>        peer_src, peer_view;
+         // The collective caches its own view: it orders on seq_x, and an invalidation that
+@@ -371,6 +378,7 @@
+         uint64_t             x_slot[2];
+         bool                 peer_logged;
+         bool                 peer_x_logged;
++        bool                 shared_staging; // XEON_MGPU_SHARED_STAGING=1: collectives reuse the copy block
+     } xlinks[4];
+     int n_xlinks;
+ 
+@@ -1378,6 +1386,10 @@
+         }
+         [ctx->xlinks[i].wrap_src release];
+         [ctx->xlinks[i].wrap_dst release];
++        if (!ctx->xlinks[i].shared_staging) {
++            [ctx->xlinks[i].wrap_x_src release];
++            [ctx->xlinks[i].wrap_x_dst release];
++        }
+         [ctx->xlinks[i].peer_view release];
+         [ctx->xlinks[i].peer_src release];
+         [ctx->xlinks[i].peer_x_view release];
+@@ -1391,6 +1403,9 @@
+         [ctx->xlinks[i].ev_x_ready release];
+         [ctx->xlinks[i].ev_x_done release];
+         free(ctx->xlinks[i].host);
++        if (!ctx->xlinks[i].shared_staging) {
++            free(ctx->xlinks[i].host_x);
++        }
+     }
+ 
+     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+@@ -2233,6 +2248,10 @@
+         link = &ctx_dst->xlinks[ctx_dst->n_xlinks++];
+         link->src_dev  = ctx_src->dev;
+         link->peer_x_ok = -1;
++        {
++            const char * ss = XEON_ENV("XEON_MGPU_SHARED_STAGING");
++            link->shared_staging = ss && ss[0] == '1';
++        }
+         id<MTLDevice> dev_src = ggml_metal_device_get_obj(ctx_src->dev);
+         id<MTLDevice> dev_dst = ggml_metal_device_get_obj(ctx_dst->dev);
+         link->ev_ready = [dev_src newSharedEvent];
+@@ -2300,6 +2319,62 @@
+ }
+ 
+ 
++// 0145: the collectives' own host staging block. Same allocation kind, alignment and wrap
++// creation as ggml_metal_xdev_link_reserve, but ordered on ev_x_done(seq_x) only: the copy
++// path and the exchange each order against their own event, so one block shared between them
++// let a partner publish into it before the copy-in blit that held it ran (ticket 31).
++static bool ggml_metal_xdev_link_reserve_x(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
++                                           struct ggml_metal_xdev_link * link, size_t size) {
++    if (link->shared_staging) {
++        // opt-out: the old shared block, both paths on one allocation
++        if (!ggml_metal_xdev_link_reserve(ctx_src, ctx_dst, link, size)) {
++            return false;
++        }
++        link->wrap_x_src = link->wrap_src;
++        link->wrap_x_dst = link->wrap_dst;
++        link->cap_x      = link->cap;
++    } else if (link->cap_x < size) {
++        // resizing frees pages a queued exchange may still read; wait it out on ev_x_done
++        if (link->seq_x > 0 && ![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
++            return false;
++        }
++        [link->wrap_x_src release];
++        [link->wrap_x_dst release];
++        free(link->host_x);
++        link->cap_x = MAX(size, (size_t) 1*1024*1024);
++        if (posix_memalign(&link->host_x, (size_t) sysconf(_SC_PAGESIZE), link->cap_x) != 0) {
++            link->host_x = NULL;
++            link->cap_x  = 0;
++            return false;
++        }
++        id<MTLDevice> dev_src = ggml_metal_device_get_obj(ctx_src->dev);
++        id<MTLDevice> dev_dst = ggml_metal_device_get_obj(ctx_dst->dev);
++        link->wrap_x_src = [dev_src newBufferWithBytesNoCopy:link->host_x
++                              length:link->cap_x options:MTLResourceStorageModeShared deallocator:nil];
++        link->wrap_x_dst = [dev_dst newBufferWithBytesNoCopy:link->host_x
++                              length:link->cap_x options:MTLResourceStorageModeShared deallocator:nil];
++        if (link->wrap_x_src == nil || link->wrap_x_dst == nil) {
++            [link->wrap_x_src release];
++            [link->wrap_x_dst release];
++            link->wrap_x_src = nil;
++            link->wrap_x_dst = nil;
++            free(link->host_x);
++            link->host_x = NULL;
++            link->cap_x  = 0;
++            return false;
++        }
++    }
++
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        fprintf(stderr, "xeon-mgpu: collective staging %s (cap %zu)\n",
++                link->shared_staging ? "shared (opt-out)" : "own block",
++                link->shared_staging ? link->cap : link->cap_x);
++    }
++    return true;
++}
++
+ // Must be called before the buffer is committed: Metal refuses a handler added after.
+ static void xeon_trace_cmd_buf(id<MTLCommandBuffer> cmd_buf) {
+     if (!xeon_mgpu_trace()) {
+@@ -3922,14 +3997,14 @@
+             // card can fail on allocation after a partner has already committed.
+             // the in-direction is a different directed link and would otherwise be checked
+             // (here) before it is reserved (at iteration j,i), so reserve it now too
+-            if (!ggml_metal_xdev_link_reserve(ctx_i, ctx_j, out_l[i][j], 2 * size) ||
+-                !ggml_metal_xdev_link_reserve(ctx_j, ctx_i, in_l[i][j], 2 * size)) {
++            if (!ggml_metal_xdev_link_reserve_x(ctx_i, ctx_j, out_l[i][j], 2 * size) ||
++                !ggml_metal_xdev_link_reserve_x(ctx_j, ctx_i, in_l[i][j], 2 * size)) {
+                 if (xeon_mgpu_trace()) fprintf(stderr, "oneshot: bail reserve i=%zu j=%zu\n", i, j);
+                 return false;
+             }
+-            if (out_l[i][j]->cap < 2 * size || in_l[i][j]->cap < 2 * size) {
++            if (out_l[i][j]->cap_x < 2 * size || in_l[i][j]->cap_x < 2 * size) {
+                 if (xeon_mgpu_trace()) fprintf(stderr, "oneshot: bail cap i=%zu j=%zu cap=%zu/%zu need=%zu\n",
+-                                               i, j, out_l[i][j]->cap, in_l[i][j]->cap, 2*size);
++                                               i, j, out_l[i][j]->cap_x, in_l[i][j]->cap_x, 2*size);
+                 return false;
+             }
+         }
+@@ -3988,7 +4063,7 @@
+                         continue;
+                     }
+                     [enc_blit copyFromBuffer:bid_self.metal sourceOffset:bid_self.offs
+-                                    toBuffer:out_l[i][j]->wrap_src destinationOffset:slot size:size];
++                                    toBuffer:out_l[i][j]->wrap_x_src destinationOffset:slot size:size];
+                 }
+                 [enc_blit endEncoding];
+             }
+@@ -4023,7 +4098,7 @@
+                     if (j == i) {
+                         continue;
+                     }
+-                    struct ggml_metal_buffer_id bid_add = { .metal = in_l[i][j]->wrap_dst, .offs = 0 };
++                    struct ggml_metal_buffer_id bid_add = { .metal = in_l[i][j]->wrap_x_dst, .offs = 0 };
+                     ggml_metal_encoder_set_buffer(enc, bid_add, 2);
+ 
+                     if (pipelines[i].cnt) {
+@@ -4095,7 +4170,9 @@
+         return false;
+     }
+     return ggml_metal_xdev_link_reserve(ctx_self, ctx_peer, link_out, size) &&
+-           ggml_metal_xdev_link_reserve(ctx_peer, ctx_self, link_in,  size);
++           ggml_metal_xdev_link_reserve(ctx_peer, ctx_self, link_in,  size) &&
++           ggml_metal_xdev_link_reserve_x(ctx_self, ctx_peer, link_out, size) &&
++           ggml_metal_xdev_link_reserve_x(ctx_peer, ctx_self, link_in,  size);
+ }
+ 
+ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
+@@ -4153,8 +4230,8 @@
+     }
+ 
+     const size_t size = ggml_nbytes(t_self);
+-    if (!ggml_metal_xdev_link_reserve(ctx_self, ctx_peer, link_out, size) ||
+-        !ggml_metal_xdev_link_reserve(ctx_peer, ctx_self, link_in,  size)) {
++    if (!ggml_metal_xdev_link_reserve_x(ctx_self, ctx_peer, link_out, size) ||
++        !ggml_metal_xdev_link_reserve_x(ctx_peer, ctx_self, link_in,  size)) {
+         return false;
+     }
+ 
+@@ -4167,8 +4244,8 @@
+     // The add reads the shared block in place of a temporary: same element type, same shape,
+     // contiguous, and the block is a page-aligned host allocation at least this long.
+     const bool fused_bnd = ggml_metal_tp2_fused_boundary(batch) && !ggml_metal_ctime() &&
+-                           link_in->wrap_dst != nil &&
+-                           [link_in->wrap_dst length] >= size &&
++                           link_in->wrap_x_dst != nil &&
++                           [link_in->wrap_x_dst length] >= size &&
+                            t_self->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(t_self) &&
+                            ggml_metal_library_get_pipeline_bin_one(ctx_self->lib, GGML_OP_ADD).pipeline != NULL;
+@@ -4184,9 +4261,9 @@
+     // the staged exchange writes offset 0, which is the one-shot's even slot, and a prefill
+     // payload can span the odd one too. both slot trackers have to know a publish landed here
+     const bool fb_res = fused_bnd && ggml_metal_fb_residual() && ggml_nrows(t_self) <= 2 &&
+-                        2*size <= [link_out->wrap_src length] && 2*size <= [link_in->wrap_dst length];
++                        2*size <= [link_out->wrap_x_src length] && 2*size <= [link_in->wrap_x_dst length];
+     const int    res_slot = (int) (seq & 1);
+-    const size_t res_off  = fb_res && res_slot ? [link_out->wrap_src length]/2 : 0;
++    const size_t res_off  = fb_res && res_slot ? [link_out->wrap_x_src length]/2 : 0;
+     const uint64_t bp_seq = fb_res ? link_out->x_slot[res_slot] : seq_prev;
+     if (fb_res) {
+         link_out->x_slot[res_slot] = seq;
+@@ -4228,7 +4305,7 @@
+                 /*.nb0  =*/ t_self->nb[0], /*.nb1  =*/ t_self->nb[1], /*.nb2  =*/ t_self->nb[2], /*.nb3  =*/ t_self->nb[3],
+             };
+             const int nth = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipe_cpy));
+-            struct ggml_metal_buffer_id bid_blk = { .metal = link_out->wrap_src, .offs = res_off };
++            struct ggml_metal_buffer_id bid_blk = { .metal = link_out->wrap_x_src, .offs = res_off };
+             ggml_metal_encoder_t ec = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
+             ggml_metal_encoder_set_pipeline(ec, pipe_cpy);
+             ggml_metal_encoder_set_bytes   (ec, &args, sizeof(args), 0);
+@@ -4242,7 +4319,7 @@
+             id<MTLBlitCommandEncoder> enc_out = [cmd_buf blitCommandEncoder];
+             if (cts != nil) { [enc_out sampleCountersInBuffer:cts atSampleIndex:cbase + 0 withBarrier:cbar]; }
+             [enc_out copyFromBuffer:bid_self.metal sourceOffset:bid_self.offs
+-                           toBuffer:link_out->wrap_src destinationOffset:0 size:size];
++                           toBuffer:link_out->wrap_x_src destinationOffset:0 size:size];
+             if (cts != nil) { [enc_out sampleCountersInBuffer:cts atSampleIndex:cbase + 1 withBarrier:cbar]; }
+             [enc_out endEncoding];
+         }
+@@ -4262,13 +4339,13 @@
+                 struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual_get(ctx_self->dev);
+                 GGML_ASSERT(st != NULL && st->state == 0);
+                 st->t       = t_self;
+-                st->buf     = link_in->wrap_dst;
++                st->buf     = link_in->wrap_x_dst;
+                 st->off     = res_off;
+                 st->ev_done = link_in->ev_x_done;
+                 st->seq     = seq_in;
+                 st->state   = 1;
+             } else {
+-                const bool added = ggml_metal_add_inplace_buffer(ctx_self, cmd_buf, t_self, link_in->wrap_dst, 0);
++                const bool added = ggml_metal_add_inplace_buffer(ctx_self, cmd_buf, t_self, link_in->wrap_x_dst, 0);
+                 GGML_ASSERT(added);
+                 if (xeon_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
+                 [cmd_buf encodeSignalEvent:link_in->ev_x_done value:seq_in];
+@@ -4276,7 +4353,7 @@
+         } else {
+             id<MTLBlitCommandEncoder> enc_in = [cmd_buf blitCommandEncoder];
+             if (cts != nil) { [enc_in sampleCountersInBuffer:cts atSampleIndex:cbase + 2 withBarrier:cbar]; }
+-            [enc_in copyFromBuffer:link_in->wrap_dst sourceOffset:0
++            [enc_in copyFromBuffer:link_in->wrap_x_dst sourceOffset:0
+                           toBuffer:bid_tmp.metal destinationOffset:bid_tmp.offs size:size];
+             if (cts != nil) { [enc_in sampleCountersInBuffer:cts atSampleIndex:cbase + 3 withBarrier:cbar]; }
+             [enc_in endEncoding];
