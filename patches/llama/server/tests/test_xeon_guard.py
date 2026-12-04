@@ -131,6 +131,33 @@ class TestXeonGuard(unittest.TestCase):
             injected.stop()
             fresh.stop()
 
+    def test_repeat_purges_prompt_cache(self):
+        # no inject env: a real degenerate repeat (XEON_REPEAT, not XEON_GUARD) must
+        # purge the prompt cache so the next request is byte-identical to a fresh server
+        rep = Engine({})
+        fresh = Engine({})
+        try:
+            rep.start()
+            fresh.start()
+
+            # a raw prompt the model continues with one token (" hello") repeated: 16 in a row trips the detector
+            repeat_prompt = "hello hello hello hello hello hello hello hello"
+            rep.request("POST", "/completion",
+                        {"prompt": repeat_prompt, "temperature": 0.0, "n_predict": 96, "stream": False})
+            log = rep.log()
+            self.assertIn("XEON_REPEAT degenerate run", log)
+            self.assertIn("XEON_REPEAT purge", log)
+
+            # the original PROMPT must now match a fresh server byte for byte
+            got_status, got = completion(rep)
+            ref_status, ref = completion(fresh)
+            self.assertEqual(got_status, 200, got)
+            self.assertEqual(ref_status, 200, ref)
+            self.assertEqual(got.get("content"), ref.get("content"))
+        finally:
+            rep.stop()
+            fresh.stop()
+
 
 if __name__ == "__main__":
     if not os.access(BINARY, os.X_OK):

@@ -558,6 +558,10 @@ guard_scan() {
     n="$(cat "$OUT/$stem"-*.server.log 2>/dev/null | grep -c "XEON_GUARD")"
     echo -e "$stem\tguard-lines\t(all)\t$([ "$n" -gt 0 ] && echo FAIL || echo PASS)\tguard lines ($stem): $n\t0" >> "$TABLES/raw.tsv"
     echo "guard lines ($stem): $n"
+    # XEON_REPEAT is informational only (legitimate repetition must not FAIL the gate)
+    local r
+    r="$(cat "$OUT/$stem"-*.server.log 2>/dev/null | grep -c "XEON_REPEAT")"
+    echo "repeat lines ($stem): $r"
 }
 
 # --- the matrix ---------------------------------------------------------------------------

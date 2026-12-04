@@ -1,4 +1,4 @@
-# 0146: the server guards against non-finite logits and degenerate runs
+# 0146: server guards non-finite logits (NaN guard) + degenerate-run cache purge
 #
 # What. tools/server/server-context.cpp: right before common_sampler_sample for a
 # slot, xeon_guard_logits() scans llama_get_logits_ith(ctx, idx) (n_vocab floats)
@@ -9,31 +9,56 @@
 # ("cache cleared after XEON_GUARD") and releases it too, then
 # llama_memory_clear(llama_get_memory(ctx), true) on both contexts, and drops
 # every prompt-cache state and every slot's checkpoints/cached tokens so nothing
-# poisoned is restored. A run of >= 64 identical sampled tokens in one
-# slot logs "XEON_GUARD degenerate run slot=%d token=%d" once per task (log
-# only, no reset; server-task.h gains a mutable guard_run_logged flag).
+# poisoned is restored. Non-finite garbage is logged XEON_GUARD.
+#
+# Ticket 31 observed FINITE-logit garbage ("0000..." / stray CJK) that the NaN
+# guard cannot fire on, persisting across later requests via the RAM prompt
+# cache. Cheap persistence breaker (NOT an error, NOT XEON_GUARD; stress gate
+# fails only on XEON_GUARD): a window of 16 identical consecutive sampled
+# tokens in one slot (own counter xeon_run_tok/xeon_run_len in process_token,
+# independent of return_tokens; spec-decoded accepted tokens go through
+# process_token too), first hit per task, logs ONE line
+#   "XEON_REPEAT degenerate run slot=%d token=%d; prompt cache purged after this request"
+# and marks the slot (bool xeon_repeat_purge on the slot; mutable
+# repeat_logged on server_task). The request itself is NOT stopped or errored.
+# The purge runs at the moment the request ends, never mid-answer: helper
+# xeon_repeat_purge_slot(slot) (log line, prompt_cache->states.clear(),
+# prompt_clear, ckpt/spec clears, llama_memory_seq_rm(ctx_tgt/ctx_dft,
+# seq_id, -1, -1), flag reset) is called right after slot.release() on the
+# stop-condition path and in the CANCEL path of process_single_task; a fallback
+# loop in update_slots purges any flagged slot that is NOT is_processing().
+# XEON_REPEAT_DISABLE=1 turns detect+purge off (read once);
+# XEON_GUARD_DISABLE=1 disables ONLY the NaN guard.
 #
 # Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md,
-# Comment 2026-12-04 plan (advisor), item (b): "Persistence explained: --parallel
-# 1 + RAM prompt cache restores a poisoned state for any prompt sharing the
-# template prefix. Guard: server/0146 non-finite logits -> error + memory clear +
-# purge prompt cache/checkpoints (XEON_GUARD_DISABLE=1, XEON_GUARD_INJECT_NAN_AT=N
-# test-only); stress gate fails on XEON_GUARD lines."
+# Comment 2026-12-04 plan (advisor) (b) + correction, and 2026-12-04
+# orchestrator note: observed corruption is finite-logit garbage; persistence
+# explained by --parallel + RAM prompt cache restoring a poisoned state for any
+# prompt sharing the template prefix; mitigate persistence without failing on
+# legitimate repetition (prefix XEON_REPEAT, not XEON_GUARD).
 #
-# Design. One pass over the n_vocab logits with std::isfinite and an early exit;
-# the scan is skipped entirely when XEON_GUARD_DISABLE=1. The guard slot is
-# released right after the error (slot.release(); slot.i_batch = -1; return;),
-# matching the sibling error paths; the purge in update_slots errors+releases any
-# other in-flight slot before clearing memory so no slot samples over a cleared
-# KV. The test-only XEON_GUARD_INJECT_NAN_AT=N overwrites logits[0] with a quiet
-# NaN at the N-th sampled token of the server's lifetime, once, so the scan
-# itself catches it.
+# Design. NaN scan: one pass over n_vocab with std::isfinite + early exit;
+# skipped when XEON_GUARD_DISABLE=1. Repeat: one pass over last 16 tokens,
+# log-once per task, no reset of request. XEON_GUARD_INJECT_NAN_AT=N (test only,
+# NOT XEON_GUARD_DISABLE) overwrites logits[0] with quiet NaN at the N-th
+# sampled token of the server's lifetime, once, so the scan itself catches it.
+# Env reads are cached once (static). Guard slot released right after error
+# (slot.release(); slot.i_batch = -1; return;) like sibling error paths; purge
+# in update_slots errors+releases any other in-flight slot first.
 #
-# Opt-out. XEON_GUARD_DISABLE=1 (no scan). XEON_GUARD_INJECT_NAN_AT=N is test-only.
+# Opt-out. XEON_GUARD_DISABLE=1 (no NaN scan; does not affect XEON_REPEAT).
+# XEON_REPEAT_DISABLE=1 (no repeat detect + no repeat purge). XEON_GUARD_INJECT_
+# NAN_AT=N test-only. XEON_GUARD lines remain XEON_GUARD; repeat uses XEON_REPEAT.
 #
 # Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch. stress-release.sh prints repeat lines (informational,
+# never FAIL). pytest patches/llama/server/tests/test_xeon_guard.py run by orchestrator.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 4efdd25..03cbfc3 100644
+index 4efdd25..411a463 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -39,7 +39,9 @@ static bool prefix_copy() {
@@ -46,7 +71,7 @@ index 4efdd25..03cbfc3 100644
  #include <memory>
  #include <filesystem>
  #include <random>
-@@ -58,6 +60,29 @@ static bool prefix_copy() {
+@@ -58,6 +60,38 @@ static bool prefix_copy() {
  
  constexpr int HTTP_POLLING_SECONDS = 1;
  
@@ -73,69 +98,142 @@ index 4efdd25..03cbfc3 100644
 +// set by xeon_guard_logits when the guard fires; update_slots purges everything before next use
 +static bool xeon_guard_fired = false;
 +
++// XEON_REPEAT_DISABLE=1 skips the degenerate-repeat detector and its cache purge
++static bool xeon_repeat_disabled() {
++    static const bool v = [] {
++        const char * e = getenv("XEON_REPEAT_DISABLE");
++        return e && strcmp(e, "1") == 0;
++    }();
++    return v;
++}
++
  static common_speculative_output_limits server_output_limits(const common_params & params) {
      if (params.embedding ||
              (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
-@@ -3146,6 +3171,66 @@ private:
+@@ -330,6 +364,12 @@ struct server_slot {
+     std::future<std::vector<common_ckpt_buffer>> ckpt_faulting;
+     int ckpt_limit = 0;
+ 
++    // 0146: set when a degenerate repeat is seen; update_slots purges this slot's cache once it is idle
++    bool xeon_repeat_purge = false;
++    // 0146: degenerate-run counter, updated for every sampled token in process_token
++    llama_token xeon_run_tok = -1;
++    int32_t xeon_run_len = 0;
++
+     void ckpt_recycle(common_prompt_checkpoint & cur) {
+         if (ckpt_spare.size() < 4 && cur.data_tgt.capacity() > 0) {
+             cur.data_tgt.clear();
+@@ -463,6 +503,8 @@ struct server_slot {
+         }
+         generated_tokens.clear();
+         generated_token_probs.clear();
++        xeon_run_tok = -1;
++        xeon_run_len = 0;
+         json_schema = json();
+ 
+         task_prev = std::move(task);
+@@ -2105,6 +2147,21 @@ private:
+         if (slot.task->params.return_tokens) {
+             slot.generated_tokens.push_back(result.tok);
+         }
++
++        // 0146: degenerate-run counter for every sampled token (independent of return_tokens);
++        // first hit per task logs once and marks the slot for the end-of-request cache purge
++        if (result.tok == slot.xeon_run_tok) {
++            slot.xeon_run_len++;
++        } else {
++            slot.xeon_run_tok = result.tok;
++            slot.xeon_run_len = 1;
++        }
++        if (slot.xeon_run_len >= 16 && !xeon_repeat_disabled() && !slot.task->repeat_logged) {
++            slot.task->repeat_logged = true;
++            slot.xeon_repeat_purge = true;
++            LOG_WRN("srv  %12.*s: XEON_REPEAT degenerate run slot=%d token=%d; prompt cache purged after this request\n", 12, __func__, slot.id, result.tok);
++        }
++
+         slot.has_next_token = true;
+ 
+         // check if there is incomplete UTF-8 character at the end
+@@ -2813,6 +2870,10 @@ private:
+                     for (auto & slot : slots) {
+                         if (slot.task && slot.task->id == task.id_target) {
+                             slot.release();
++                            if (slot.xeon_repeat_purge) {
++                                // 0146: cancelled flagged slot must not keep poisoned cache
++                                xeon_repeat_purge_slot(slot);
++                            }
+                             break;
+                         }
+                     }
+@@ -3146,6 +3207,75 @@ private:
      };
  #endif
  
++    // 0146: drop every prompt-cache state and clear this slot's cache and memory. Call only
++    // after the slot is released (idle); the flag is reset here so the purge runs once.
++    void xeon_repeat_purge_slot(server_slot & slot) {
++        slot.xeon_repeat_purge = false;
++        LOG_WRN("srv  %12.*s: XEON_REPEAT purge: slot %d cache and prompt cache dropped\n", 12, __func__, slot.id);
++        if (prompt_cache) {
++            prompt_cache->states.clear();
++        }
++        slot.prompt_clear();
++        slot.ckpt_spare.clear();
++        slot.spec_ckpt.clear();
++        slot.spec_draft.clear();
++        slot.spec_i_batch.clear();
++        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
++        if (ctx_dft) {
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
++        }
++    }
++
 +    // 0146: scan the logits for a slot right before it is sampled. A non-finite value means
 +    // the engine produced a poisoned distribution (ticket 31): the task gets a 500, the slot
 +    // is released, the memory is cleared and every cached/checkpointed state is dropped so a
-+    // later prompt cannot restore the poison. A run of >= 64 identical tokens is logged once
-+    // per task (log only, no reset). XEON_GUARD_DISABLE=1 disables the scan;
-+    // XEON_GUARD_INJECT_NAN_AT=N (test only) injects one NaN at the N-th sampled token.
++    // later prompt cannot restore the poison. The degenerate-repeat detector lives in
++    // process_token (xeon_run_tok/xeon_run_len); it marks the slot and the purge runs at
++    // request end. XEON_GUARD_DISABLE=1 disables the scan;
++    // XEON_REPEAT_DISABLE=1 disables the repeat purge; XEON_GUARD_INJECT_NAN_AT=N (test only)
++    // injects one NaN at the N-th sampled token.
 +    void xeon_guard_logits(server_slot & slot, int tok_idx) {
-+        if (xeon_guard_disabled()) {
++        const bool guard_off = xeon_guard_disabled();
++        const bool repeat_off = xeon_repeat_disabled();
++        if (guard_off && repeat_off) {
 +            return;
 +        }
 +
-+        static long n_sampled = 0;
-+        const long inject_at = xeon_guard_inject_nan_at();
-+        const bool inject = inject_at > 0 && ++n_sampled == inject_at;
++        if (!guard_off) {
++            static long n_sampled = 0;
++            const long inject_at = xeon_guard_inject_nan_at();
++            const bool inject = inject_at > 0 && ++n_sampled == inject_at;
 +
-+        float * logits = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
-+        if (logits == nullptr) {
-+            return;
-+        }
-+        const int n_vocab = llama_vocab_n_tokens(vocab);
-+
-+        if (inject) {
-+            // test-only injection: poison the logits the scan is about to check
-+            logits[0] = std::numeric_limits<float>::quiet_NaN();
-+        }
-+
-+        bool non_finite = false;
-+        for (int i = 0; i < n_vocab; ++i) {
-+            if (!std::isfinite(logits[i])) {
-+                non_finite = true;
-+                break;
++            float * logits = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
++            if (logits == nullptr) {
++                return;
 +            }
-+        }
++            const int n_vocab = llama_vocab_n_tokens(vocab);
 +
-+        if (non_finite) {
-+            LOG_ERR("srv  %12.*s: XEON_GUARD non-finite logits slot=%d n_past=%d\n", 12, __func__, slot.id, (int) slot.prompt.tokens.size());
-+            xeon_guard_fired = true;
-+            send_error(slot, "engine produced non-finite logits; cache cleared", ERROR_TYPE_SERVER);
-+            slot.release();
-+            slot.i_batch = -1;
-+            return; // purge happens in update_slots
-+        }
++            if (inject) {
++                // test-only injection: poison the logits the scan is about to check
++                logits[0] = std::numeric_limits<float>::quiet_NaN();
++            }
 +
-+        // degenerate run: the same token 64 times in a row, logged once per task
-+        if (slot.generated_tokens.size() >= 64) {
-+            const size_t n = slot.generated_tokens.size();
-+            bool same = true;
-+            for (size_t i = n - 64; i < n; ++i) {
-+                if (slot.generated_tokens[i] != slot.generated_tokens[n - 1]) {
-+                    same = false;
++            bool non_finite = false;
++            for (int i = 0; i < n_vocab; ++i) {
++                if (!std::isfinite(logits[i])) {
++                    non_finite = true;
 +                    break;
 +                }
 +            }
-+            if (same && !slot.task->guard_run_logged) {
-+                slot.task->guard_run_logged = true;
-+                LOG_WRN("srv  %12.*s: XEON_GUARD degenerate run slot=%d token=%d\n", 12, __func__, slot.id, slot.generated_tokens.back());
++
++            if (non_finite) {
++                LOG_ERR("srv  %12.*s: XEON_GUARD non-finite logits slot=%d n_past=%d\n", 12, __func__, slot.id, (int) slot.prompt.tokens.size());
++                xeon_guard_fired = true;
++                send_error(slot, "engine produced non-finite logits; cache cleared", ERROR_TYPE_SERVER);
++                slot.release();
++                slot.i_batch = -1;
++                return; // purge happens in update_slots
 +            }
 +        }
 +    }
@@ -143,7 +241,7 @@ index 4efdd25..03cbfc3 100644
      void update_slots() {
  #ifdef DEBUG_TIMINGS
          static int64_t t_prev = 0;
-@@ -3160,6 +3245,36 @@ private:
+@@ -3160,6 +3290,45 @@ private:
          }
  #endif
  
@@ -177,10 +275,19 @@ index 4efdd25..03cbfc3 100644
 +            }
 +        }
 +
++        // 0146 repeat purge: fallback for a flagged slot that is idle but was not purged at its
++        // release site (e.g. cancelled in process_single_task before this pass). Slots still
++        // processing are skipped; their purge happens at their own release site.
++        for (auto & slot : slots) {
++            if (slot.xeon_repeat_purge && !slot.is_processing()) {
++                xeon_repeat_purge_slot(slot);
++            }
++        }
++
          // check if all slots are idle
          {
              bool all_idle = true;
-@@ -4380,6 +4495,12 @@ private:
+@@ -4380,6 +4549,12 @@ private:
              llama_token id;
              {
                  scoped_timer timer(t_sampl, n_sampl);
@@ -193,17 +300,28 @@ index 4efdd25..03cbfc3 100644
                  id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
              }
  
+@@ -4414,6 +4589,10 @@ private:
+                 slot.print_timings();
+                 send_final_response(slot);
+                 slot.release();
++                if (slot.xeon_repeat_purge) {
++                    // 0146: request just finished; purge now, before a new task can use this slot
++                    xeon_repeat_purge_slot(slot);
++                }
+ 
+                 return;
+             }
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 752595b..aa6dcd8 100644
+index 752595b..4213755 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -175,6 +175,10 @@ struct server_task {
      // used by SERVER_TASK_TYPE_METRICS
      bool metrics_reset_bucket = false;
  
-+    // 0146: set once when the degenerate-run guard has logged for this task (mutable: the
-+    // slot holds a const task pointer but the guard only flips this log-once flag)
-+    mutable bool guard_run_logged = false;
++    // 0146: set once when the degenerate-repeat detector has logged for this task (mutable:
++    // the slot holds a const task pointer but the detector only flips this log-once flag)
++    mutable bool repeat_logged = false;
 +
      // used by SERVER_TASK_TYPE_DECISION
      // where to read the model output of each option, exactly one of the two lists is used
