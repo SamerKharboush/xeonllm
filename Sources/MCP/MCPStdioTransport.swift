@@ -179,6 +179,12 @@ actor MCPStdioTransport {
         }
     }
 
+    /// For tests: the child process identifier.
+    var pid: Int32 { process.processIdentifier }
+
+    /// For tests: whether the child is still running.
+    var isRunning: Bool { process.isRunning }
+
     /// For tests: requests still waiting.
     var waiting: Int { pending.count }
 

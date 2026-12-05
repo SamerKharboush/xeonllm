@@ -593,6 +593,9 @@ enum EngineLock {
         save(read().filter { $0 != pid })
     }
 
+    /// The recorded PIDs, for callers that need the same safety decision as reapOrphans.
+    static var currentPIDs: [Int32] { read() }
+
     /// Kills any recorded PID still alive whose executable lives inside one of our app
     /// bundles, then clears the file. Returns whether at least one orphan was reaped.
     @discardableResult

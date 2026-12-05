@@ -17,6 +17,7 @@ actor XeonMCPService {
     }
 
     private var sessions: [UUID: Session] = [:]
+    private(set) var lastStartedStdio: MCPStdioTransport?
     private var legacyListeners: [UUID: Task<Void, Never>] = [:]
     private var legacyReady: [UUID: CheckedContinuation<URL, Error>] = [:]
     private var legacyResponses: [UUID: [Int: CheckedContinuation<WireResponse, Error>]] = [:]
@@ -201,7 +202,7 @@ actor XeonMCPService {
         }
     }
 
-    private func connect(_ server: MCPServer) async throws {
+    func connect(_ server: MCPServer) async throws {
         if sessions[server.id] != nil { return }
         var connected = server
         if connected.transport == .automatic {
@@ -214,10 +215,13 @@ actor XeonMCPService {
             }
         }
         sessions[server.id] = Session(server: connected)
+        var startedStdio: MCPStdioTransport?
         do {
             if connected.transport == .stdio {
                 let transport = try MCPStdioTransport(server: connected)
                 try await transport.start()
+                startedStdio = transport
+                lastStartedStdio = transport
                 sessions[server.id]?.stdio = transport
             }
             if connected.transport == .webSocket { try await startWebSocket(connected) }
@@ -230,6 +234,7 @@ actor XeonMCPService {
             guard result["protocolVersion"] is String else { throw MCPError.invalidResponse }
             try await notify(serverID: server.id, method: "notifications/initialized", params: [:])
         } catch {
+            await startedStdio?.stop()
             if server.transport == .automatic && connected.transport == .streamableHTTP {
                 sessions.removeValue(forKey: server.id)
                 connected.transport = .serverSentEvents

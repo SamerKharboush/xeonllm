@@ -2436,11 +2436,31 @@ final class ServerController: ObservableObject {
             // UI reach the other program, and the user sees its model and its errors (a 403 from
             // a separate llama-server on 127.0.0.1:8080, 2026-11-04). Refuse with its name.
             if let holder = await Task.detached(operation: { Self.portHolder(settings.port) }).value {
-                if holder.isOurs {
+                let ownPID = self?.process?.processIdentifier
+                if holder.isOurs, let pid = holder.pid,
+                   Self.mayReapPortHolder(pid: pid, ppid: Self.parentPID(pid), isOurs: holder.isOurs,
+                                          lockfilePIDs: EngineLock.currentPIDs,
+                                          lastStoppedPID: self?.lastStoppedPID, ownPID: ownPID) {
                     EngineLock.reapOrphans()
-                    try? await Task.sleep(for: .milliseconds(500))
+                    // reapOrphans only knows listed PIDs; reap this holder too, after
+                    // rechecking that its executable is still one of our engines.
+                    if kill(pid, 0) == 0 {
+                        var buffer = [CChar](repeating: 0, count: 4096)
+                        if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0,
+                           String(cString: buffer).contains(AppInfo.name + ".app/Contents/Resources/bin") {
+                            kill(pid, SIGTERM)
+                            usleep(500_000)
+                            if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+                        }
+                    }
                 }
-                if let still = await Task.detached(operation: { Self.portHolder(settings.port) }).value {
+                var still = await Task.detached(operation: { Self.portHolder(settings.port) }).value
+                for _ in 0..<32 {
+                    guard still != nil else { break }
+                    try? await Task.sleep(for: .milliseconds(250))
+                    still = await Task.detached(operation: { Self.portHolder(settings.port) }).value
+                }
+                if let still {
                     self?.failPortInUse(port: settings.port, holder: still)
                     return
                 }
@@ -2454,6 +2474,35 @@ final class ServerController: ObservableObject {
         let name: String
         /// An engine from one of our own bundles, left behind by an earlier run.
         let isOurs: Bool
+    }
+
+    /// Whether a port holder is safe to reap. A launchd-adopted engine, this
+    /// controller's last stopped engine, or a listed PID with no live parent is
+    /// ours to signal; the controller's own live process and engines with another
+    /// live parent are not.
+    nonisolated static func mayReapPortHolder(pid: Int32?, ppid: Int32?, isOurs: Bool,
+                                  lockfilePIDs: [Int32], lastStoppedPID: Int32?,
+                                  ownPID: Int32?) -> Bool {
+        guard isOurs, let pid, pid != ownPID else { return false }
+        if pid == lastStoppedPID || ppid == 1 { return true }
+        // A listed PID with a live non-launchd parent belongs to another server
+        // or app instance; only an unknown parent is safe to reap.
+        return ppid == nil && lockfilePIDs.contains(pid)
+    }
+
+    /// Whether `pid` is alive and its executable is one of our bundle's engines.
+    nonisolated static func isOurEngine(_ pid: Int32) -> Bool {
+        guard pid > 1, kill(pid, 0) == 0 else { return false }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+        return String(cString: buffer).contains(AppInfo.name + ".app/Contents/Resources/bin")
+    }
+
+    private static func parentPID(_ pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Int32(info.pbi_ppid)
     }
 
     /// The program listening on 127.0.0.1:`port`, or nil when nothing answers there.
@@ -2938,15 +2987,13 @@ final class ServerController: ObservableObject {
             Self.reapChildren(of: p.processIdentifier)
             let pid = p.processIdentifier
             lastStoppedPID = pid
-            // Drop this engine's PID now: once process is niled below, the termination
-            // handler's guard skips its own removal.
-            EngineLock.remove(pid: pid)
             let prewarm = prewarmActive
             let port = currentPort
             // SIGKILL fallback in case the deferred terminate stalls: the engine's
             // working set has to be freed.
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
                 if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+                EngineLock.remove(pid: pid)
                 // children that outlived their engine are adopted by launchd by now
                 EngineLock.reapStrayEngines()
             }
@@ -2963,7 +3010,12 @@ final class ServerController: ObservableObject {
                 p.terminate()
             }
         } else if let pid = lastStoppedPID {
-            EngineLock.remove(pid: pid)
+            // The PID may have been reused by now: signal it only while it is still
+            // one of our engines, and keep it listed while it lives.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
+                if Self.isOurEngine(pid) { kill(pid, SIGKILL) }
+                if kill(pid, 0) != 0 || !Self.isOurEngine(pid) { EngineLock.remove(pid: pid) }
+            }
         }
         process = nil
         state = .stopped
@@ -2983,13 +3035,21 @@ final class ServerController: ObservableObject {
         stopDiscovery()
         defer { process = nil; state = .stopped }
         guard let p = process else {
-            if let pid = lastStoppedPID { EngineLock.remove(pid: pid) }
+            if let pid = lastStoppedPID {
+                // The PID may have been reused: only wait on or signal one of our engines.
+                var waited = 0
+                while Self.isOurEngine(pid) && waited < 20 {
+                    usleep(100_000)
+                    waited += 1
+                }
+                if Self.isOurEngine(pid) { kill(pid, SIGKILL) }
+                EngineLock.remove(pid: pid)
+            }
             return
         }
         let pid = p.processIdentifier
         lastStoppedPID = pid
         Self.reapChildren(of: pid)
-        EngineLock.remove(pid: pid)
         if prewarmActive {
             Self.slotSaveBlocking(port: currentPort,
                                   file: Self.externalSlotFile(port: currentPort).lastPathComponent,
@@ -3002,6 +3062,7 @@ final class ServerController: ObservableObject {
             waited += 1
         }
         if p.isRunning { kill(pid, SIGKILL) }
+        EngineLock.remove(pid: pid)
     }
 
     /// Restart with new settings, if currently up. Waits (bounded) for the old
