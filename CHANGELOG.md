@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.10] - 2026-12-04
+
+A reliability release for ticket 31 (two-card answers that fill with stray tokens or zeros): the cross-card collectives on a tensor split stage through each link's own host block instead of sharing the copy path's block, a non-finite logit row fails the request and clears the cache and the prompt cache, and a degenerate run of 16 identical tokens drops the prompt cache and that slot's cache when the request ends. The llama.cpp series is 156 patches on the pin `d81235049`; the new ones are `mgpu/0145` and `server/0146`.
+
+### Changed
+
+- **The other defaults are unchanged since 0.2.9** (SMALLM, the fusions F1/F2/F3, Q4_K V3, the Q6_K repack, FA two-rows, the 0128 G=4, the f16 KV cache); R2 confirms each still takes effect (proofs15: Qwen3-4B Q4_K_M, card 1, default 71.199/71.217 t/s against 67.010/67.009 with both opt-outs, cb max 75.4/75.3 ms; method in the release notes).
+
+### Fixed
+
+- **The cross-card collectives on a tensor split stage through each link's own host block** (ticket 31, `mgpu/0145`): the collectives took the copy path's host staging block at offset 0 with independent ordering, a code-read race; each link's collectives now have their own block. Not shown to cause ticket 31. R2 proofs16: default logs `collective staging own block`, opt-out `shared (opt-out)`, texts byte-identical; the dev check of the same launch counted `XEON_XDEV events=2016` in both arms (method in the release notes). The 35B and the other Dynamic MoE app launches are layer splits, where `mgpu/0145` does not run. Opt-out `XEON_MGPU_SHARED_STAGING=1`.
+- **A non-finite logit row fails the request and clears the caches** (`server/0146`): HTTP 500 "engine produced non-finite logits; cache cleared", and the cache and the prompt cache are cleared; the next request is HTTP 200 with text identical to a fresh server (method in the release notes). Opt-out `XEON_GUARD_DISABLE=1`.
+- **A degenerate run of 16 identical tokens drops the prompt cache and the slot's cache** (`server/0146`, `XEON_REPEAT`): the request continues, and when it ends the prompt cache and that slot's cache are dropped, so a degenerate state is not restored for later prompts; the cost is that the next prompt is read again from scratch (method in the release notes). Opt-out `XEON_REPEAT_DISABLE=1`.
+
+### Known issues
+
+F3 does not help on a tensor split. The QVK opt-out (`XEON_QVK_Q4K_W64_FUSE=1`) text differs from the default after ~375 chars on one prompt; the shipped default matches 0.2.1. The Q4_K repack loses decode and stays off. The first request after a launch can still differ with "Repeatable answers" on. A rare silent server exit right after Metal init was seen twice on the 35B Q6_K; the app now logs the cause and retries once (ticket 21 closed, not reproduced). Two-card tensor-split answers can intermittently fill with stray tokens or zeros (ticket 31, closed as not reproduced since 2026-12-03; reopened on any marker): the cause is not identified; corrected, the 35B arm of the earlier stress runs was a layer split (Dynamic MoE), not a tensor split, and Bonsai's layer arm corrupted too, so the class is not tensor-only code; 0.2.10 does not claim a fix, it limits persistence (the repeat purge) and the stress gate fails any answer with corruption markers; R3: 404 cells, 0 corruption-marker hits, 0 guard and 0 degenerate-run lines. The `MCPStdioTransportTests` race remains.
+
 ## [0.2.9] - 2026-12-04
 
 A speed release for the 64-lane FirePro D700 (wave64) cards: dense prefill at depth takes a 64x64 tiled transpose kernel for the transposed V copy and gives soft_max a full wave64, and the Q6_K repack decode picks the two-row v1 kernel for n=1 shapes with at most 512 output rows and keeps v2 elsewhere. The llama.cpp series is 154 patches on the pin `d81235049`; the new ones are `metal/0142`, `metal/0143` and `metal/0144`.
