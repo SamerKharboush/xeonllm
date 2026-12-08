@@ -3252,8 +3252,8 @@ final class ShellWordsTests: XCTestCase {
 
 final class UpdateCheckerTests: XCTestCase {
     func testVersionComparison() {
-        XCTAssertTrue(UpdateChecker.isVersion("0.2.10", newerThan: "0.2.9"))
         XCTAssertTrue(UpdateChecker.isVersion("0.2.11", newerThan: "0.2.10"))
+        XCTAssertTrue(UpdateChecker.isVersion("0.2.12", newerThan: "0.2.11"))
         XCTAssertTrue(UpdateChecker.isVersion("0.82", newerThan: "0.81.1"))
         XCTAssertTrue(UpdateChecker.isVersion("1.0", newerThan: "0.81.1"))
         XCTAssertTrue(UpdateChecker.isVersion("0.81.2", newerThan: "0.81.1"))
@@ -3400,44 +3400,44 @@ final class SystemPromptResolutionTests: XCTestCase {
 
 final class ReleaseNotesRangeTests: XCTestCase {
     private func d(_ s: String) -> Date { UpdateChecker.isoDate.date(from: s)! }
-    /// No release published after v0.2.10 (2026-12-03).
+    /// No release published after v0.2.11 (2026-12-03).
     private var list: [(String, String, Date)] {
-        [("0.2.10", "v029", d("2026-12-03T10:00:00Z")),
+        [("0.2.11", "v029", d("2026-12-03T10:00:00Z")),
          ("0.87.31-beta.8", "beta", d("2026-11-13T18:01:33Z")),
          ("0.81.66", "old", d("2026-01-05T10:00:00Z"))]
     }
 
     func testBetaNumberedAboveReleaseIsNotNewer() {
-        let out = UpdateChecker.notesToShow(all: list, current: "0.2.10")
-        XCTAssertEqual(out.map(\.0), ["0.2.10"],
-                       "0.87.31-beta.8 sorts above 0.2.10 numerically but is older by date")
+        let out = UpdateChecker.notesToShow(all: list, current: "0.2.11")
+        XCTAssertEqual(out.map(\.0), ["0.2.11"],
+                       "0.87.31-beta.8 sorts above 0.2.11 numerically but is older by date")
     }
 
     func testReleasePublishedAfterCurrentIsShown() {
-        let withNewer = [("0.2.10", "new", d("2026-12-03T10:00:00Z"))] + list
-        let out = UpdateChecker.notesToShow(all: withNewer, current: "0.2.9")
-        XCTAssertEqual(out.map(\.0), ["0.2.10"])
+        let withNewer = [("0.2.11", "new", d("2026-12-03T10:00:00Z"))] + list
+        let out = UpdateChecker.notesToShow(all: withNewer, current: "0.2.10")
+        XCTAssertEqual(out.map(\.0), ["0.2.11"])
     }
 
     func testBetaRunningShowsLaterRelease() {
-        let out = UpdateChecker.notesToShow(all: [("0.2.10", "v029", d("2026-12-03T10:00:00Z")),
+        let out = UpdateChecker.notesToShow(all: [("0.2.11", "v029", d("2026-12-03T10:00:00Z")),
                                                  ("0.87.31-beta.8", "beta", d("2026-11-13T18:01:33Z"))],
                                             current: "0.87.31-beta.8")
-        XCTAssertEqual(out.map(\.0), ["0.2.10"])
+        XCTAssertEqual(out.map(\.0), ["0.2.11"])
     }
 
     func testRunningVersionNotOnGitHubShowsNewestByDate() {
         let out = UpdateChecker.notesToShow(all: list, current: "0.3.0-dev")
-        XCTAssertEqual(out.map(\.0), ["0.2.10"])
+        XCTAssertEqual(out.map(\.0), ["0.2.11"])
     }
 
     func testUpToDateShowsOnlyTheCurrentVersion() {
-        let out = UpdateChecker.notesToShow(all: list, current: "0.2.10")
-        XCTAssertEqual(out.map(\.0), ["0.2.10"])
+        let out = UpdateChecker.notesToShow(all: list, current: "0.2.11")
+        XCTAssertEqual(out.map(\.0), ["0.2.11"])
     }
 
     func testEmptyListShowsNothing() {
-        XCTAssertTrue(UpdateChecker.notesToShow(all: [], current: "0.2.10").isEmpty)
+        XCTAssertTrue(UpdateChecker.notesToShow(all: [], current: "0.2.11").isEmpty)
     }
 }
 

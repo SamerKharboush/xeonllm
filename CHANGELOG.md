@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.2.11] - 2026-12-08
+
+This release fixes the two-card 35B text corruption (ticket 31), keeps the 35B's prefill command buffers under 100 ms (ticket 36), and makes the app recover from its own engine left on the port (ticket 34). With it, no 0.2 ticket is open. The llama.cpp series is 165 patches on the pin `d81235049`; 0147-0155 are new.
+
+### Fixed
+
+- **Two-card 35B NaN and stray tokens** (ticket 31, `moe/0155`): the display card sized its expert cache from free VRAM the window server only lends. Its free figure is now capped at the working set minus `XEON_DMOE_DISPLAY_FLOOR_MIB` (default 1712, so 4432 MiB on a D700). A card that holds expert layers but gets 0 slots turns mixed execution off.
+- **35B prefill command buffers** (ticket 36, `metal/0154`): the main-thread share cap now also applies to the default prefill split. R2's largest 35B prefill buffer is 61.2 ms, down from 100.5-101.9 ms.
+- **The app stops its own unlisted engine that holds the port** (ticket 34), and waits up to 8 s for the port before reporting "already in use".
+- **An engine stays in `engine.pid` until it has exited.**
+- **A failed MCP server start no longer leaks its process.**
+- **The MCP transport race test runs again:** its fake server forked once per line (about 85 ms on a Mac Pro 6,1) and never raced. 706 tests, 0 failures.
+
+### Added
+
+Diagnostics, all off or behaviour-neutral by default: `server/0147` `XEON_GUARD_TRACE`, `core/0148` `XEON_SCHED_SYNC_SPLITS`, and the `moe/0149`-`0153` Dynamic MoE probes and hardening.
+
+### Changed
+
+Some answers are worded slightly differently from 0.2.10, deterministically. The new prefill split rounds a few ops differently: the 0.2.10 engine with `XEON_N_MAIN=16` reproduces 0.2.11's text.
+
+### Known issues
+
+- One Bonsai-27B stress cell (20.5k tokens, about 14 t/s) ran past the test driver's 900 s limit after the repeat guard cleared its cache.
+- The rest is as 0.2.10; see the release notes.
+
 ## [0.2.10] - 2026-12-04
 
 A reliability release for ticket 31 (two-card answers that fill with stray tokens or zeros): the cross-card collectives on a tensor split stage through each link's own host block instead of sharing the copy path's block, a non-finite logit row fails the request and clears the cache and the prompt cache, and a degenerate run of 16 identical tokens drops the prompt cache and that slot's cache when the request ends. The llama.cpp series is 156 patches on the pin `d81235049`; the new ones are `mgpu/0145` and `server/0146`.
