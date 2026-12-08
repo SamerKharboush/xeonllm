@@ -1,0 +1,478 @@
+# 0149: Dynamic MoE cache safety by per-device graph epochs, opt-in
+#
+# What. The Dynamic MoE cache policy (src/llama-xeon-dmoe.cpp) decides that a retired slot
+# can be freed, that a table version can be rewritten and that an uploaded slot is resident
+# from one process-wide counter, xeon_dmoe_completed_value() (xeon-moe/xeon-dmoe.cpp:42,
+# 464-472). That counter is bumped by xeon_dmoe_mark_completed() inside ggml_metal_synchronize
+# (ggml/src/ggml-metal/ggml-metal-context.m), which waits only for THAT Metal context's (card's)
+# command buffers. On a two-card layer split (GGML_METAL_DEVICE_LIST=0,1) consecutive ubatches
+# are not synchronized between llama_decode calls, so card 1's in-flight graph can still read a
+# slot or table version that card 0's later syncs have already declared free. This patch adds
+# per-device graph epochs: submitted[d] counts graphs that entered graph_compute on device d,
+# done[d] is the highest graph index known complete there, and a "mark" is a submitted[]
+# snapshot. Safe(mark) is done[d] >= mark[d] for every device.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md (the 35B Q6_K
+# two-card Dynamic MoE launch intermittently produces non-finite logits and stray tokens; single
+# card is clean; a poisoned expert-cache slot outside the KV cache fits a slot freed and
+# overwritten while the other card still reads it). The policy's "sync >= mark + 2" tests assume
+# one card; with two, a sync of one card counts as completion for graphs still running on the
+# other.
+#
+# Switches (both default off, no behaviour change when unset).
+#   XEON_DMOE_RACE_LOG=1 -> detector only: the current decision is kept, and when the code acts
+#     while Safe(mark) is false it prints one stderr line per event (first 50 per process, then
+#     every 1000th):
+#       XEON_DMOE_RACE <free-slot|rewrite-version|promote> il=<il> slot=<s> mark=[a,b] done=[a,b] sync=<g_completed>
+#   XEON_DMOE_EPOCH=1 -> the fix: the freeing/rewriting/promoting tests use Safe(mark) instead
+#     of the scalar counter. The "+16" expiry of never-carried slots stays on the scalar counter
+#     (it is a liveness bound, not a cross-card safety decision).
+#   When either switch is set, one line prints at init:
+#       xeon-dmoe: epoch mode=<detect|fix> devices=<n>
+#
+# Design. xeon-moe/xeon-dmoe.{h,cpp}: atomics submitted[d], done[d], in_graph[d] over
+# XEON_DMOE_MAX_DEVICES, plus xeon_dmoe_graph_enter/exit, xeon_dmoe_epoch_mark/done/safe and
+# xeon_dmoe_epoch_finish. ggml-metal-context.m: submitted[d]++ and in_graph[d]=true at the DMoE
+# block of ggml_metal_graph_compute (before any command buffer is committed), cleared on every
+# return; ggml_metal_synchronize captures s=submitted[d] before the wait and, after the wait and
+# ggml_metal_device_upload_drain, sets done[d]=max(done[d], in_graph[d] ? s-1 : s), so a
+# mid-graph sync certifies only graphs before the one being encoded. The existing
+# xeon_dmoe_mark_completed() call and g_completed are unchanged. The policy records a mark beside
+# each retire_sync, version_retired[v], encoded_sync, reserved_sync and vmask_sync and tests
+# Safe(mark) at the four safety sites (free retired slot, free carried duplicate, promote carried
+# slot, rewrite table version) when XEON_DMOE_EPOCH=1.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+# ToshLLM credit: the per-device epoch policy and the two opt-in switches are a ToshLLM change
+# for ticket 31; the surrounding Dynamic MoE code is upstream llama.cpp.
+#
+diff --git a/xeon-moe/xeon-dmoe.h b/xeon-moe/xeon-dmoe.h
+--- a/xeon-moe/xeon-dmoe.h
++++ b/xeon-moe/xeon-dmoe.h
+@@ -154,6 +154,24 @@
+ uint64_t xeon_dmoe_last_value(void);
+ bool     xeon_dmoe_wait_completed(uint64_t seen, int timeout_us);
+ 
++// Per-device graph epochs (ticket 31). submitted[d] counts the graphs that entered graph_compute
++// on device d; done[d] is the highest graph index known complete on that device. A mark is a
++// submitted[] snapshot and Safe(mark) is done[d] >= mark[d] for every device. The dynamic cache
++// policy uses marks instead of the one process-wide completed counter when XEON_DMOE_EPOCH=1;
++// XEON_DMOE_RACE_LOG=1 only reports when the scalar counter would act before Safe(mark).
++void     xeon_dmoe_graph_enter(int dev);
++void     xeon_dmoe_graph_exit(int dev);
++int      xeon_dmoe_epoch_devices(void);
++void     xeon_dmoe_epoch_mark(uint64_t * mark);
++void     xeon_dmoe_epoch_done(uint64_t * done);
++bool     xeon_dmoe_epoch_safe(const uint64_t * mark);
++uint64_t xeon_dmoe_epoch_submitted(int dev);
++void     xeon_dmoe_epoch_finish(int dev, uint64_t submitted_before_wait);
++// sync generation: bumped by epoch_finish (after the wait + upload drain). An upload is only
++// known complete when a sync that started after the encode has finished (gen[d] > encoded_gen[d]).
++void     xeon_dmoe_epoch_gen(uint64_t * gen);
++bool     xeon_dmoe_epoch_gen_safe(const uint64_t * gen);
++
+ // Uploads host bytes into GPU tensors on a queue of their own, through a bounded stage.
+ struct xeon_dmoe_copy {
+     const void * dst;       // ggml_tensor
+diff --git a/xeon-moe/xeon-dmoe.cpp b/xeon-moe/xeon-dmoe.cpp
+--- a/xeon-moe/xeon-dmoe.cpp
++++ b/xeon-moe/xeon-dmoe.cpp
+@@ -43,6 +43,12 @@
+ std::mutex              g_done_mutex;
+ std::condition_variable g_done_cv;
+ 
++// per-device graph epochs (ticket 31)
++std::atomic<uint64_t> g_submitted[MAX_DEVICES];
++std::atomic<uint64_t> g_done[MAX_DEVICES];
++std::atomic<bool>     g_in_graph[MAX_DEVICES];
++std::atomic<uint64_t> g_sync_gen[MAX_DEVICES];   // bumped by epoch_finish, after wait + upload drain
++
+ xeon_dmoe_uploader    g_uploader[MAX_DEVICES] = {};
+ std::atomic<bool>     g_has_uploader[MAX_DEVICES] = { false };
+ static void (*g_uploader_factory)(void) = nullptr;
+@@ -214,8 +220,8 @@
+     return g_tables;
+ }
+ 
+-void xeon_dmoe_publish_version(int version) { g_version.store(version, std::memory_order_release); }
+-int  xeon_dmoe_published_version(void)      { return g_version.load(std::memory_order_acquire); }
++void xeon_dmoe_publish_version(int version) { g_version.store(version, std::memory_order_seq_cst); }
++int  xeon_dmoe_published_version(void)      { return g_version.load(std::memory_order_seq_cst); }
+ 
+ uint64_t xeon_dmoe_tick_next(void) { return g_tick.fetch_add(1) + 1; }
+ static std::atomic<bool> g_wide{false};
+@@ -471,6 +477,75 @@
+ 
+ uint64_t xeon_dmoe_completed_value(void) { return g_completed.load(); }
+ 
++void xeon_dmoe_graph_enter(int dev) {
++    if (dev < 0 || dev >= MAX_DEVICES) return;
++    g_in_graph[dev].store(true, std::memory_order_relaxed);
++    g_submitted[dev].fetch_add(1, std::memory_order_seq_cst);
++}
++
++void xeon_dmoe_graph_exit(int dev) {
++    if (dev < 0 || dev >= MAX_DEVICES) return;
++    g_in_graph[dev].store(false, std::memory_order_relaxed);
++}
++
++int xeon_dmoe_epoch_devices(void) {
++    return g_highest_dev < 0 ? 1 : g_highest_dev + 1;
++}
++
++void xeon_dmoe_epoch_mark(uint64_t * mark) {
++    const int n = xeon_dmoe_epoch_devices();
++    for (int d = 0; d < n && d < MAX_DEVICES; ++d) {
++        mark[d] = g_submitted[d].load(std::memory_order_seq_cst);
++    }
++}
++
++void xeon_dmoe_epoch_done(uint64_t * done) {
++    const int n = xeon_dmoe_epoch_devices();
++    for (int d = 0; d < n && d < MAX_DEVICES; ++d) {
++        done[d] = g_done[d].load(std::memory_order_acquire);
++    }
++}
++
++bool xeon_dmoe_epoch_safe(const uint64_t * mark) {
++    const int n = xeon_dmoe_epoch_devices();
++    for (int d = 0; d < n && d < MAX_DEVICES; ++d) {
++        if (g_done[d].load(std::memory_order_acquire) < mark[d]) return false;
++    }
++    return true;
++}
++
++uint64_t xeon_dmoe_epoch_submitted(int dev) {
++    if (dev < 0 || dev >= MAX_DEVICES) return 0;
++    return g_submitted[dev].load(std::memory_order_acquire);
++}
++
++void xeon_dmoe_epoch_finish(int dev, uint64_t s) {
++    if (dev < 0 || dev >= MAX_DEVICES) return;
++    // a mid-graph sync only certifies graphs submitted before the one still being encoded
++    const uint64_t prev = g_in_graph[dev].load(std::memory_order_relaxed) ? (s > 0 ? s - 1 : 0) : s;
++    uint64_t cur = g_done[dev].load(std::memory_order_relaxed);
++    while (prev > cur && !g_done[dev].compare_exchange_weak(cur, prev, std::memory_order_release, std::memory_order_relaxed)) {
++    }
++    // 0149: a sync completed for this device, after the wait and ggml_metal_device_upload_drain
++    g_sync_gen[dev].fetch_add(1, std::memory_order_seq_cst);
++}
++
++void xeon_dmoe_epoch_gen(uint64_t * gen) {
++    const int n = xeon_dmoe_epoch_devices();
++    for (int d = 0; d < n && d < MAX_DEVICES; ++d) {
++        gen[d] = g_sync_gen[d].load(std::memory_order_seq_cst);
++    }
++}
++
++bool xeon_dmoe_epoch_gen_safe(const uint64_t * gen) {
++    // strict: every device in use must have completed a sync that started after the encode
++    const int n = xeon_dmoe_epoch_devices();
++    for (int d = 0; d < n && d < MAX_DEVICES; ++d) {
++        if (g_sync_gen[d].load(std::memory_order_seq_cst) <= gen[d]) return false;
++    }
++    return true;
++}
++
+ bool xeon_dmoe_wait_completed(uint64_t seen, int timeout_us) {
+     std::unique_lock<std::mutex> lock(g_done_mutex);
+     return g_done_cv.wait_for(lock, std::chrono::microseconds(timeout_us), [seen] { return g_completed.load() != seen; });
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -779,6 +779,11 @@
+         uint8_t  parts  = 0;              // PREFILL: which of gate/up/down have been copied
+         uint64_t reserved_sync = 0;
+         uint64_t encoded_sync  = 0;
++        // 0149: per-device submitted[] snapshot taken with each sync above (ticket 31)
++        uint64_t reserved_mark[XEON_DMOE_MAX_DEVICES] = {};
++        uint64_t encoded_mark[XEON_DMOE_MAX_DEVICES]  = {};
++        uint64_t encoded_gen[XEON_DMOE_MAX_DEVICES]   = {};   // 0149: sync gen at encode completion
++        uint64_t retire_mark[XEON_DMOE_MAX_DEVICES]   = {};
+         bool     claimed = false;         // PREFILL: taken by a bank upload rather than by admission
+         bool     drop    = false;         // PREFILL: the expert was already resident or on its way
+     };
+@@ -790,6 +795,7 @@
+     uint64_t lent = 0, lent_dropped = 0;
+     std::vector<uint8_t> vmask;
+     std::vector<uint64_t> vmask_sync;    // completed graphs when a layer's mask last changed
++    std::vector<uint64_t> vmask_mark;    // 0149: submitted[] snapshot with vmask_sync (n_layer*MAX_DEVICES)
+     std::vector<uint8_t> full;           // parts a slot needs: 7, or 5 when gate and up share a bank
+     std::vector<int> prefill_slots;
+     uint64_t vpromotions = 0, vexpired = 0;
+@@ -853,7 +859,26 @@
+     int32_t * tables = nullptr;
+     int cur_version = 0;
+     uint64_t version_retired[XEON_DMOE_VERSIONS] = {};
++    uint64_t version_mark[XEON_DMOE_VERSIONS][XEON_DMOE_MAX_DEVICES] = {};   // 0149
+     bool dirty = false;
++
++    // 0149: opt-in switches (ticket 31). Both default off: no behaviour change.
++    static bool epoch_on()    { static const bool on = getenv("XEON_DMOE_EPOCH") != nullptr;    return on; }
++    static bool race_log_on() { static const bool on = getenv("XEON_DMOE_RACE_LOG") != nullptr; return on; }
++    // one stderr line per unsafe act under XEON_DMOE_RACE_LOG: first 50, then every 1000th
++    void race(const char * what, int il, int s, const uint64_t * mark) {
++        static std::atomic<int> n{0};
++        const int k = n.fetch_add(1, std::memory_order_relaxed);
++        if (k >= 50 && (k % 1000) != 0) return;
++        uint64_t done[XEON_DMOE_MAX_DEVICES];
++        xeon_dmoe_epoch_done(done);
++        const int nd = xeon_dmoe_epoch_devices();
++        fprintf(stderr, "XEON_DMOE_RACE %s il=%d slot=%d mark=[", what, il, s);
++        for (int d = 0; d < nd; ++d) fprintf(stderr, "%s%llu", d ? "," : "", (unsigned long long) mark[d]);
++        fprintf(stderr, "] done=[");
++        for (int d = 0; d < nd; ++d) fprintf(stderr, "%s%llu", d ? "," : "", (unsigned long long) done[d]);
++        fprintf(stderr, "] sync=%llu\n", (unsigned long long) xeon_dmoe_completed_value());
++    }
+ 
+     std::thread th;
+     std::atomic<bool> stop{false};
+@@ -1148,8 +1173,18 @@
+                 slot & sl = slots[gs];
+                 const int il = gs / Q, s = gs % Q;
+                 const size_t key = (size_t) il*n_expert + sl.e;
+-                if (sl.drop && ((sl.parts == full[il] && sync > sl.encoded_sync) || sync > sl.reserved_sync + 16) && vmask[il] == 0) {
++                const bool carried = sl.parts == full[il];
++                // 0149: freeing/promoting a carried slot needs BOTH graph safety (Safe(mark)) and
++                // proof the upload finished (a sync started after the encode: gen > encoded_gen)
++                const bool enc_ready = epoch_on() ? (carried && xeon_dmoe_epoch_safe(sl.encoded_mark)
++                                                              && xeon_dmoe_epoch_gen_safe(sl.encoded_gen))
++                                                 : (carried && sync > sl.encoded_sync);
++                if (sl.drop && (enc_ready || sync > sl.reserved_sync + 16) && vmask[il] == 0) {
+                     // a duplicate: free the slot once nothing can still be copying into it
++                    if (race_log_on() && carried && !(xeon_dmoe_epoch_safe(sl.encoded_mark)
++                                                       && xeon_dmoe_epoch_gen_safe(sl.encoded_gen))) {
++                        race("free-slot", il, s, sl.encoded_mark);
++                    }
+                     auto & lst = vplan[il];
+                     lst.erase(std::remove_if(lst.begin(), lst.end(), [s](auto & q) { return q.second == s; }), lst.end());
+                     sl.state = FREE; sl.e = -1; sl.parts = 0; sl.drop = false; sl.claimed = false;
+@@ -1157,7 +1192,11 @@
+                 } else if (sl.drop) {
+                     ++i;
+                     continue;
+-                } else if (sl.parts == full[il] && sync > sl.encoded_sync) {
++                } else if (enc_ready) {
++                    if (race_log_on() && !(xeon_dmoe_epoch_safe(sl.encoded_mark)
++                                           && xeon_dmoe_epoch_gen_safe(sl.encoded_gen))) {
++                        race("promote", il, s, sl.encoded_mark);
++                    }
+                     sl.state = RESIDENT; sl.since = now; sl.uses = 0; sl.claimed = false;
+                     resident_slot[key] = s;
+                     if (xeon_hostcache_on()) xeon_hostcache_drop(il, sl.e);
+@@ -1188,7 +1227,12 @@
+         // 3. retired slots nobody can still read
+         for (size_t i = 0; i < retiring_slots.size();) {
+             slot & sl = slots[retiring_slots[i]];
+-            if (sl.retire_sync != UINT64_MAX && sync >= sl.retire_sync + 2) {
++            const bool free_ok = epoch_on() ? xeon_dmoe_epoch_safe(sl.retire_mark)
++                                            : (sl.retire_sync != UINT64_MAX && sync >= sl.retire_sync + 2);
++            if (sl.retire_sync != UINT64_MAX && free_ok) {
++                if (race_log_on() && !xeon_dmoe_epoch_safe(sl.retire_mark)) {
++                    race("free-slot", (int) (retiring_slots[i] / Q), (int) (retiring_slots[i] % Q), sl.retire_mark);
++                }
+                 sl.state = FREE; sl.e = -1;
+                 std::lock_guard<std::mutex> lock(vp_mutex);
+                 free_list[retiring_slots[i] / Q].push_back(retiring_slots[i] % Q);
+@@ -1254,6 +1298,7 @@
+                     free_list[il].pop_back();
+                     slot & sl = slots[(size_t) il*Q + s];
+                     sl.state = PREFILL; sl.e = e; sl.gen++; sl.parts = 0; sl.reserved_sync = sync;
++                    xeon_dmoe_epoch_mark(sl.reserved_mark);
+                     vplan[il].push_back({ e, s });
+                     prefill_slots.push_back(il*Q + s);
+                     pending[key] = 1;
+@@ -1348,7 +1393,14 @@
+             int next = -1;
+             for (int k = 1; k < XEON_DMOE_VERSIONS; ++k) {
+                 const int v = (cur_version + k) % XEON_DMOE_VERSIONS;
+-                if (sync >= version_retired[v] + 2) { next = v; break; }
++                // 0149: rewriting a table version is a safety decision (ticket 31)
++                if (epoch_on() ? xeon_dmoe_epoch_safe(version_mark[v]) : sync >= version_retired[v] + 2) {
++                    if (race_log_on() && !xeon_dmoe_epoch_safe(version_mark[v])) {
++                        race("rewrite-version", -1, v, version_mark[v]);
++                    }
++                    next = v;
++                    break;
++                }
+             }
+             if (next >= 0) {
+                 for (int il = 0; il < n_layer; ++il) {
+@@ -1366,9 +1418,13 @@
+                 // however many syncs passed while this cycle ran
+                 const uint64_t sync_pub = xeon_dmoe_completed_value();
+                 version_retired[cur_version] = sync_pub;
++                xeon_dmoe_epoch_mark(version_mark[cur_version]);
+                 cur_version = next;
+                 for (int gs : retiring_slots) {
+-                    if (slots[gs].retire_sync == UINT64_MAX) slots[gs].retire_sync = sync_pub;
++                    if (slots[gs].retire_sync == UINT64_MAX) {
++                        slots[gs].retire_sync = sync_pub;
++                        xeon_dmoe_epoch_mark(slots[gs].retire_mark);
++                    }
+                 }
+                 publishes++;
+                 dirty = false;
+@@ -1520,6 +1576,7 @@
+                 const int gs = r.il*p.Q + s;
+                 auto & sl = p.slots[gs];
+                 sl.state = policy::PREFILL; sl.e = e; sl.gen++; sl.parts = 0; sl.reserved_sync = sync;
++                xeon_dmoe_epoch_mark(sl.reserved_mark);
+                 sl.claimed = true; sl.drop = false;
+                 lst.push_back({ e, s });
+                 p.prefill_slots.push_back(gs);
+@@ -1535,13 +1592,18 @@
+                 pe.push_back(e); ps.push_back(s);
+                 auto & sl = p.slots[(size_t) r.il*p.Q + s];
+                 sl.parts |= (uint8_t) (1u << r.which);
+-                if (sl.parts == p.full[r.il]) sl.encoded_sync = xeon_dmoe_completed_value();
++                if (sl.parts == p.full[r.il]) {
++                    sl.encoded_sync = xeon_dmoe_completed_value();
++                    xeon_dmoe_epoch_mark(sl.encoded_mark);
++                    xeon_dmoe_epoch_gen(sl.encoded_gen);
++                }
+             }
+             plan->promo_expert = pe.data();
+             plan->promo_slot   = ps.data();
+             plan->n_promo      = (int) pe.size();
+             p.vmask[r.il] |= (uint8_t) (1u << r.which);
+             p.vmask_sync[r.il] = xeon_dmoe_completed_value();
++            xeon_dmoe_epoch_mark(&p.vmask_mark[(size_t) r.il*XEON_DMOE_MAX_DEVICES]);
+             if (p.vmask[r.il] == p.full[r.il]) {
+                 if (rows) {
+                     lst.erase(std::remove_if(lst.begin(), lst.end(), [rows](auto & q) { return rows[q.first] > 0; }), lst.end());
+@@ -2433,6 +2495,16 @@
+         pol->vplan.resize(n_layer);
+         pol->vmask.assign(n_layer, 0);
+         pol->vmask_sync.assign(n_layer, 0);
++        pol->vmask_mark.assign((size_t) n_layer*XEON_DMOE_MAX_DEVICES, 0);
++        // 0149: one line when a switch is set (ticket 31); both default off
++        {
++            static bool logged = false;
++            if (!logged && (policy::epoch_on() || policy::race_log_on())) {
++                logged = true;
++                fprintf(stderr, "xeon-dmoe: epoch mode=%s devices=%d\n",
++                        policy::epoch_on() ? "fix" : "detect", xeon_dmoe_epoch_devices());
++            }
++        }
+         pol->full.assign(n_layer, 7);
+         pol->obs_next_dev.assign(g_moe_devices.size(), 1);
+         for (int il = 0; il < n_layer; ++il) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -1479,6 +1479,12 @@
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     // nothing completes while a command buffer is still held open
+     ggml_metal_cmd_buf_hold_flush(ctx);
++
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++    // 0149: snapshot submitted[d] before the wait; a mid-graph sync certifies only earlier graphs
++    const int dmoe_dev = xeon_dmoe_enabled() ? ggml_metal_device_index(ctx->dev) : -1;
++    const uint64_t dmoe_sub = dmoe_dev >= 0 ? xeon_dmoe_epoch_submitted(dmoe_dev) : 0;
++#endif
+ 
+     // pending waits guard memory a peer blit can still be reading, so they must run and complete before synchronize returns
+     if (ctx->n_ev_wait_pending > 0 || ctx->n_peer_waits > 0) {
+@@ -1519,6 +1525,10 @@
+ 
+     // in-flight staged uploads count as pending backend operations
+     ggml_metal_device_upload_drain(ctx->dev);
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++    // 0149: after the wait and the drain, done[d] covers every graph submitted before the wait
++    if (dmoe_dev >= 0) xeon_dmoe_epoch_finish(dmoe_dev, dmoe_sub);
++#endif
+     if (cbp_on) {
+         atomic_fetch_add_explicit(&g_cbp_drain_ns,
+                 clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - cbp_t, memory_order_relaxed);
+@@ -4651,6 +4661,13 @@
+     return j;
+ }
+ 
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++// 0149: clear the per-device "in graph_compute" flag on every exit of ggml_metal_graph_compute
++static inline void xeon_dmoe_graph_leave(ggml_metal_t ctx, bool on) {
++    if (on) xeon_dmoe_graph_exit(ggml_metal_device_index(ctx->dev));
++}
++#endif
++
+ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+     // timeline: host span of this call is kind 22, taken at every return; GPU spans of the
+     // command buffers committed here and in the encode_async block are kind 21
+@@ -4679,6 +4696,11 @@
+     // mixed layers get their event values in submission order, before any parallel encoding;
+     // a dynamic cache also pins the residency table this graph reads
+     const bool dmoe_on = xeon_dmoe_enabled();
++    // 0149: enter before the published_version read (Dekker: this graph's submitted[] must be
++    // visible before the policy snapshots its mark), and before any command buffer is committed
++    if (dmoe_on) {
++        xeon_dmoe_graph_enter(ggml_metal_device_index(ctx->dev));
++    }
+     const int dmoe_version = dmoe_on ? xeon_dmoe_published_version() : 0;
+     bool dmoe_ticked = false;
+     for (int i = 0; dmoe_on && i < gf->n_nodes; ++i) {
+@@ -4952,6 +4974,9 @@
+ 
+             // timeline: host span of this call (kind 22)
+             if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++            xeon_dmoe_graph_leave(ctx, dmoe_on);
++#endif
+             return GGML_STATUS_SUCCESS;
+         }
+ 
+@@ -4980,6 +5005,9 @@
+ 
+             // timeline: host span of this call (kind 22)
+             if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++            xeon_dmoe_graph_leave(ctx, dmoe_on);
++#endif
+             return GGML_STATUS_SUCCESS;
+         }
+ 
+@@ -5098,6 +5126,9 @@
+ 
+                     // timeline: host span of this call (kind 22)
+                     if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++                    xeon_dmoe_graph_leave(ctx, dmoe_on);
++#endif
+                     return GGML_STATUS_FAILED;
+                 }
+             }
+@@ -5115,6 +5146,9 @@
+ 
+                     // timeline: host span of this call (kind 22)
+                     if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++                    xeon_dmoe_graph_leave(ctx, dmoe_on);
++#endif
+                     return GGML_STATUS_FAILED;
+                 }
+ 
+@@ -5132,6 +5166,9 @@
+                     GGML_LOG_INFO("%s: command buffer %d aborted", __func__, i);
+                     // timeline: host span of this call (kind 22)
+                     if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++                    xeon_dmoe_graph_leave(ctx, dmoe_on);
++#endif
+                     return GGML_STATUS_ABORTED;
+                 }
+ 
+@@ -5163,6 +5200,9 @@
+ 
+     // timeline: host span of this call (kind 22)
+     if (tl_on) { xeon_dmoe_timeline(22, gf->n_nodes, tl_enter, xeon_dmoe_host_seconds()); }
++#ifdef XEON_ENABLE_DYNAMIC_MOE
++    xeon_dmoe_graph_leave(ctx, dmoe_on);
++#endif
+     return GGML_STATUS_SUCCESS;
+ }
+ 

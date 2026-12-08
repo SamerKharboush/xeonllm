@@ -1,0 +1,26 @@
+# 0154: a batch graph that keeps the default prefill split also caps the main thread's share (ticket 36)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# What. ggml-metal-context.m, graph_compute: the clamp n_main = MIN(n_main, n_nodes/(n_cb+1)) from
+# 0081 ran only when the time estimate raised n_cb above n_cb_prefill. A graph the estimate predicted
+# short kept n_cb == n_cb_prefill (4, five buffers) with n_main = MAX(64, n_nodes/10) = 64, so on the
+# 35B Q6_K (card 1, ub 1024) the third prefill graph put 64 of its 102 nodes in the main thread's
+# buffer and that buffer read 98-102 ms against the ~100 ms limit. The clamp now runs at
+# n_cb >= n_cb_prefill. XEON_N_MAIN still overrides it; decode graphs (no cbg) are unchanged.
+#
+--- a/ggml/src/ggml-metal/ggml-metal-context.m	2026-12-07 11:43:06
++++ b/ggml/src/ggml-metal/ggml-metal-context.m	2026-12-07 11:43:06
+@@ -4803,7 +4803,10 @@
+     if (n_main_env < 0 && ctx->adapt_n_main) {
+         n_main = ggml_metal_adapt_n_main(ctx, gf->n_nodes, n_main);
+     }
+-    if (cbg != NULL && n_main_env < 0 && n_cb > ctx->n_cb_prefill) {
++    // ticket 36: also when the estimate kept the default prefill split (n_cb == n_cb_prefill): a
++    // graph predicted short still gave the main thread MAX(64, n_nodes/10) nodes, 64 of 102 on the
++    // 35B, and that one buffer read ~100 ms
++    if (cbg != NULL && n_main_env < 0 && n_cb >= ctx->n_cb_prefill) {
+         n_main = MIN(n_main, MAX(1, gf->n_nodes/(n_cb + 1)));
+     }
+     ctx->n_cb_last = n_cb;

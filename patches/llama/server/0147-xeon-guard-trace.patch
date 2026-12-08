@@ -1,0 +1,329 @@
+# 0147: server traces the first non-finite graph node after XEON_GUARD fires
+#
+# What. tools/server/server-context.cpp: with XEON_GUARD_TRACE=1 the server installs
+# params_base.cb_eval = xeon_guard_trace_cb (ggml_backend_sched_eval_callback) before
+# common_init_from_params creates the context. While not armed the ask phase returns false
+# for every node (no graph split, no cost); when the 0146 guard fires ("XEON_GUARD
+# non-finite logits") the trace arms ("XEON_GUARD_TRACE armed: the next decode is traced").
+# During that one decode the ask phase returns true for every computed node and the data
+# phase copies each node's output to host (ggml_backend_tensor_get) and counts non-finite
+# values for F32/F16/BF16 (other types count as skipped-type). Nodes without
+# GGML_TENSOR_FLAG_COMPUTE (the unselected token/embd/mixed select-branches of the input
+# builder, never computed) are never observed, injected or checked, and count as
+# not_computed. On the FIRST node with any non-finite value it logs ONE line
+#   "XEON_GUARD_TRACE first non-finite: node=<i> name=<t->name> op=<ggml_op_desc(t)>
+#    type=<ggml_type_name> ne=[a,b,c,d] buffer=<ggml_backend_buffer_name(t->buffer) or host>
+#    nonfinite=<count>/<n> first_at=<flat index>"
+# plus one line per non-null src[i] ("XEON_GUARD_TRACE   src<i> name=... op=... type=...
+# ne=[...] buffer=... nonfinite=<count | valid/invalid via ggml_validate_row_data for
+# quantized srcs | not-computed for an unselected-branch src | skipped-type | unchecked>");
+# the remaining nodes are only counted, then decode() logs "XEON_GUARD_TRACE done:
+# nodes=<checked> nonfinite_nodes=<n> skipped_type=<n> not_computed=<n>"
+# (nonfinite_nodes=0 says the logits were poisoned with no non-finite node output) and
+# disarms. The data phase always returns true: the graph always finishes and the traced
+# decode only reads tensors, so results do not change.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md, Comment
+# 2026-12-05 evening (REOPENED, 0.2.11 R3): on the 35B Q6_K two-card Dynamic MoE launch,
+# once one request produces non-finite logits EVERY later request on that server does too,
+# even a fresh 106-token prompt after the 0146 purge cleared memory, prompt cache and
+# checkpoints. The poisoned state is therefore outside the KV cache (device weights, the
+# Dynamic MoE hot-expert cache or device state) and reproduces on every decode until
+# restart. A per-node trace armed after the first guard trip names the culprit: which op,
+# which device/buffer, and whether its inputs were already non-finite.
+#
+# Design. One static state struct (xeon_guard_trace), one callback, one arming hook in
+# xeon_guard_logits (0146's "XEON_GUARD non-finite logits" site), one install hook in the
+# server_context constructor before common_init_from_params, one finish hook in decode()
+# after llama_process returns (the llama_decode boundary; the callback alone has no
+# end-of-graph signal). The ask phase skips nodes without GGML_TENSOR_FLAG_COMPUTE
+# (ggml.h): the input builder (llama-graph.cpp) keeps token/embd/mixed branches via
+# ggml_build_forward_select and only the selected one is computed, so an unselected node's
+# buffer holds stale bytes and reading it is a false positive. Host copies are one
+# std::vector per observed node, sized ggml_nbytes (decode tensors are a few MB). The
+# callback is installed only when XEON_GUARD_TRACE=1, so the default build pays nothing.
+# Test-only injector XEON_GUARD_TRACE_INJECT=<node-name substring> (needs
+# XEON_GUARD_TRACE=1) asks for every computed node whose name contains the substring in
+# every decode and overwrites element 0 of its output with a quiet NaN (F32 only; logs once
+# "XEON_GUARD_TRACE_INJECT poisons <name>"), so request 1 trips the guard and the armed
+# trace on request 2 names that node first.
+#
+# Opt-in. XEON_GUARD_TRACE=1 (default off: no callback, no behaviour change).
+# XEON_GUARD_TRACE_REARM=1 re-arms after every guard trip (default: once per server
+# lifetime). XEON_GUARD_TRACE_INJECT=<substring> test-only.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch. pytest patches/llama/server/tests/test_xeon_guard_trace.py
+# run by orchestrator.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -40,6 +40,8 @@
+ #include <cstddef>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdint>
++#include <cstdio>
+ #include <exception>
+ #include <limits>
+ #include <memory>
+@@ -90,6 +92,219 @@
+         return e && strcmp(e, "1") == 0;
+     }();
+     return v;
++}
++
++// 0147: XEON_GUARD_TRACE=1 installs xeon_guard_trace_cb on the context before it is created.
++// After the 0146 guard fires, the next decode is traced node by node: the first node whose
++// output holds a non-finite value is logged with its op, type, shape, buffer and sources, then
++// the decode summary. XEON_GUARD_TRACE_REARM=1 re-arms after every guard trip (default: once
++// per server lifetime). XEON_GUARD_TRACE_INJECT=<substring> (test only) poisons element 0 of
++// every node whose name contains the substring, in every decode, so the guard fires on request
++// 1 and the armed trace on request 2 names that node as the first non-finite one.
++static bool xeon_guard_trace_enabled() {
++    static const bool v = [] {
++        const char * e = getenv("XEON_GUARD_TRACE");
++        return e && strcmp(e, "1") == 0;
++    }();
++    return v;
++}
++
++static bool xeon_guard_trace_rearm() {
++    static const bool v = [] {
++        const char * e = getenv("XEON_GUARD_TRACE_REARM");
++        return e && strcmp(e, "1") == 0;
++    }();
++    return v;
++}
++
++static const char * xeon_guard_trace_inject() {
++    static const char * v = getenv("XEON_GUARD_TRACE_INJECT");
++    return v;
++}
++
++struct xeon_guard_trace_state {
++    bool armed = false;       // the next decode is traced
++    bool ever_armed = false;  // a guard trip already armed (REARM=0 arms only the first)
++    bool in_decode = false;   // a traced decode is in flight
++    bool logged_first = false;
++    bool inject_logged = false;
++    int  nodes = 0;           // nodes observed in this decode
++    int  nonfinite_nodes = 0;
++    int  skipped_type = 0;
++    int  not_computed = 0;    // unselected-branch nodes (no GGML_TENSOR_FLAG_COMPUTE)
++};
++
++static xeon_guard_trace_state xeon_guard_trace;
++
++// 0147: count non-finite values in a host copy of t (F32/F16/BF16 only). first_at is the flat
++// index of the first one; skipped is set for any other type, a quantized tensor or no buffer.
++static int64_t xeon_guard_trace_nonfinite(const ggml_tensor * t, int64_t & first_at, bool & skipped) {
++    first_at = -1;
++    skipped = true;
++    if (t->buffer == nullptr || ggml_is_quantized(t->type)) {
++        return 0;
++    }
++    const int64_t n = ggml_nelements(t);
++    std::vector<uint8_t> host(ggml_nbytes(t));
++    ggml_backend_tensor_get(t, host.data(), 0, host.size());
++    skipped = false;
++    int64_t nf = 0;
++    if (t->type == GGML_TYPE_F32) {
++        const float * p = (const float *) host.data();
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(p[i])) {
++                if (first_at < 0) {
++                    first_at = i;
++                }
++                nf++;
++            }
++        }
++    } else if (t->type == GGML_TYPE_F16) {
++        const ggml_fp16_t * p = (const ggml_fp16_t *) host.data();
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(ggml_fp16_to_fp32(p[i]))) {
++                if (first_at < 0) {
++                    first_at = i;
++                }
++                nf++;
++            }
++        }
++    } else if (t->type == GGML_TYPE_BF16) {
++        const ggml_bf16_t * p = (const ggml_bf16_t *) host.data();
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(ggml_bf16_to_fp32(p[i]))) {
++                if (first_at < 0) {
++                    first_at = i;
++                }
++                nf++;
++            }
++        }
++    } else {
++        skipped = true;
++    }
++    return nf;
++}
++
++// 0147: one "XEON_GUARD_TRACE   src<i>" line for a non-null source of the first non-finite
++// node: the non-finite count for F32/F16/BF16, valid/invalid (ggml_validate_row_data on a host
++// copy) for quantized sources, skipped-type/unchecked otherwise.
++static void xeon_guard_trace_log_src(int i, const ggml_tensor * s) {
++    const char * nf;
++    char nfs[64];
++    if (s->op != GGML_OP_NONE && !(s->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        // unselected select-branch (llama-graph.cpp input builder): never computed, its
++        // buffer holds stale bytes, so reading it is a false positive
++        nf = "not-computed";
++    } else if (s->buffer == nullptr) {
++        nf = "unchecked";
++    } else if (ggml_is_quantized(s->type)) {
++        std::vector<uint8_t> host(ggml_nbytes(s));
++        ggml_backend_tensor_get(s, host.data(), 0, host.size());
++        const size_t row = ggml_row_size(s->type, s->ne[0]);
++        const int64_t n_rows = s->ne[1] * s->ne[2] * s->ne[3];
++        bool valid = row > 0 && host.size() >= (size_t) n_rows * row;
++        for (int64_t r = 0; valid && r < n_rows; ++r) {
++            valid = ggml_validate_row_data(s->type, host.data() + r * row, row);
++        }
++        nf = valid ? "valid" : "invalid";
++    } else if (s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16) {
++        int64_t first_at = -1;
++        bool skipped = false;
++        snprintf(nfs, sizeof(nfs), "%lld", (long long) xeon_guard_trace_nonfinite(s, first_at, skipped));
++        nf = nfs;
++    } else {
++        nf = "skipped-type";
++    }
++    LOG_ERR("srv  %12.*s: XEON_GUARD_TRACE   src%d name=%s op=%s type=%s ne=[%lld,%lld,%lld,%lld] buffer=%s nonfinite=%s\n",
++            12, __func__, i, s->name, ggml_op_desc(s), ggml_type_name(s->type),
++            (long long) s->ne[0], (long long) s->ne[1], (long long) s->ne[2], (long long) s->ne[3],
++            s->buffer ? ggml_backend_buffer_name(s->buffer) : "host", nf);
++}
++
++// 0147: ggml_backend_sched_eval_callback. Not armed and no inject substring: ask returns false
++// for every node, so the scheduler does not split the graph (no cost beyond the call). Armed:
++// ask returns true for every computed node and the data phase reads its output (the only write
++// is the test-only injector) and counts non-finite values. Nodes without
++// GGML_TENSOR_FLAG_COMPUTE (unselected select-branches) are never observed. The data phase
++// always returns true: the graph always runs to the end, the armed decode never changes results.
++static bool xeon_guard_trace_cb(ggml_tensor * t, bool ask, void * ud) {
++    xeon_guard_trace_state & st = *static_cast<xeon_guard_trace_state *>(ud);
++    const char * inject = xeon_guard_trace_inject();
++    const bool matches = inject && strstr(t->name, inject) != nullptr;
++
++    // unselected select-branch (llama-graph.cpp input builder): never computed, so never
++    // observed, injected or checked; reading its buffer would be a false positive
++    if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        if (ask && st.armed) {
++            st.not_computed++;
++        }
++        return !ask;
++    }
++
++    if (ask) {
++        if (st.armed) {
++            st.in_decode = true;
++            return true;
++        }
++        return matches; // test-only injector: observe that node in every decode
++    }
++
++    if (matches && t->type == GGML_TYPE_F32 && t->buffer) {
++        // test-only injector: poison element 0 so the 0146 guard fires on this request
++        const float nan = std::numeric_limits<float>::quiet_NaN();
++        ggml_backend_tensor_set(t, &nan, 0, sizeof(nan));
++        if (!st.inject_logged) {
++            st.inject_logged = true;
++            LOG_WRN("srv  %12.*s: XEON_GUARD_TRACE_INJECT poisons %s\n", 12, __func__, t->name);
++        }
++    }
++
++    if (!st.armed) {
++        return true;
++    }
++
++    st.nodes++;
++    int64_t first_at = -1;
++    bool skipped = false;
++    const int64_t nf = xeon_guard_trace_nonfinite(t, first_at, skipped);
++    if (skipped) {
++        st.skipped_type++;
++    } else if (nf > 0) {
++        st.nonfinite_nodes++;
++        if (!st.logged_first) {
++            st.logged_first = true;
++            LOG_ERR("srv  %12.*s: XEON_GUARD_TRACE first non-finite: node=%d name=%s op=%s type=%s ne=[%lld,%lld,%lld,%lld] buffer=%s nonfinite=%lld/%lld first_at=%lld\n",
++                    12, __func__, st.nodes - 1, t->name, ggml_op_desc(t), ggml_type_name(t->type),
++                    (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
++                    t->buffer ? ggml_backend_buffer_name(t->buffer) : "host",
++                    (long long) nf, (long long) ggml_nelements(t), (long long) first_at);
++            for (int i = 0; i < GGML_MAX_SRC; ++i) {
++                if (t->src[i]) {
++                    xeon_guard_trace_log_src(i, t->src[i]);
++                }
++            }
++        }
++    }
++    return true;
++}
++
++// 0147: the traced decode just ended (called from decode() after llama_process returns): log the
++// summary line and disarm. A traced decode with no non-finite node says so (nonfinite_nodes=0).
++static void xeon_guard_trace_finish() {
++    xeon_guard_trace_state & st = xeon_guard_trace;
++    if (!st.in_decode) {
++        return;
++    }
++    st.in_decode = false;
++    LOG_WRN("srv  %12.*s: XEON_GUARD_TRACE done: nodes=%d nonfinite_nodes=%d skipped_type=%d not_computed=%d%s\n",
++            12, __func__, st.nodes, st.nonfinite_nodes, st.skipped_type, st.not_computed,
++            st.nonfinite_nodes == 0 ? " (no node output was non-finite; the logits were poisoned elsewhere)" : "");
++    st.armed = false;
++    st.logged_first = false;
++    st.nodes = 0;
++    st.nonfinite_nodes = 0;
++    st.skipped_type = 0;
++    st.not_computed = 0;
+ }
+ 
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+@@ -1317,6 +1532,12 @@
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
++        // 0147: install the per-node trace callback before the context (and its scheduler) exists
++        if (xeon_guard_trace_enabled()) {
++            params_base.cb_eval           = xeon_guard_trace_cb;
++            params_base.cb_eval_user_data = &xeon_guard_trace;
++        }
++
+         llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+@@ -3268,6 +3489,12 @@
+             if (non_finite) {
+                 LOG_ERR("srv  %12.*s: XEON_GUARD non-finite logits slot=%d n_past=%d\n", 12, __func__, slot.id, (int) slot.prompt.tokens.size());
+                 xeon_guard_fired = true;
++                // 0147: arm the per-node trace so the NEXT decode names the first non-finite node
++                if (xeon_guard_trace_enabled() && (!xeon_guard_trace.ever_armed || xeon_guard_trace_rearm())) {
++                    xeon_guard_trace.ever_armed = true;
++                    xeon_guard_trace.armed = true;
++                    LOG_WRN("srv  %12.*s: XEON_GUARD_TRACE armed: the next decode is traced\n", 12, __func__);
++                }
+                 send_error(slot, "engine produced non-finite logits; cache cleared", ERROR_TYPE_SERVER);
+                 slot.release();
+                 slot.i_batch = -1;
+@@ -4372,6 +4599,9 @@
+             }
+         });
+ 
++        // 0147: the traced decode (if any) just finished: log the summary and disarm
++        xeon_guard_trace_finish();
++
+         if (ret != 0) {
+             {
+                 std::string err;

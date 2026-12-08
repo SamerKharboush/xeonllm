@@ -1,0 +1,46 @@
+# 0153: fill the Dynamic MoE VRAM arena once at init (ticket 31)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# What. Arena allocation in src/llama-xeon-dmoe.cpp: each per-device arena buffer is filled with
+# one byte value right after it is allocated. ggml_backend_buffer_clear does this with one blit
+# fill per device for a private VRAM buffer.
+#   XEON_DMOE_ARENA_FILL unset   -> 0x00 (default)
+#   XEON_DMOE_ARENA_FILL=off     -> not filled (the old behaviour)
+#   XEON_DMOE_ARENA_FILL=<0-255> -> that byte. 255 makes every f16 block scale NaN, so a read of
+#                                   a slot whose expert was never written fails at once.
+# Log line per device: "xeon_dmoe: arena on device <d> filled with 0x<vv> (<n> MiB)".
+#
+# Why. The arena was never cleared, so it held whatever an earlier process left in VRAM. Any
+# read of a slot before its expert is written decodes stale bytes. In Q4_K/Q6_K blocks the f16
+# scales can then be Inf or NaN. That reaches the residual and then the next layer's router.
+# This fits the ticket 31 signature: failures depend on machine history and on the arena size,
+# and a cold power-off cleared them once. From advisor round 6, 2026-12-07.
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+index 55c7e86fc..d8b7d3d2a 100644
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -2563,6 +2563,22 @@ static void dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & h
+         // arena writers bypass tensor_set; keep every byte canonical
+         ggml_backend_metal_mark_canonical(buf);
+ #endif
++        // 0153: the arena is VRAM that an earlier process may have left anything in; a slot read
++        // before its expert is written then decodes stale bytes (f16 block scales -> Inf/NaN).
++        // Fill it once at init. XEON_DMOE_ARENA_FILL: unset = 0x00 (default), "off" = leave as is,
++        // <0..255> = that byte (255 makes every f16 scale NaN, so any read of an unwritten slot
++        // fails at once: the ticket 31 repro switch).
++        {
++            const char * fe = getenv("XEON_DMOE_ARENA_FILL");
++            if (fe == nullptr || strcmp(fe, "off") != 0) {
++                const int fv = fe ? (atoi(fe) & 0xff) : 0;
++                ggml_backend_buffer_clear(buf, (uint8_t) fv);
++                fprintf(stderr, "xeon_dmoe: arena on device %d filled with 0x%02x (%.0f MiB)\n",
++                        g_moe_devices[di], fv, ggml_backend_buffer_get_size(buf)/1048576.0);
++            } else {
++                fprintf(stderr, "xeon_dmoe: arena on device %d not filled (XEON_DMOE_ARENA_FILL=off)\n", g_moe_devices[di]);
++            }
++        }
+         g_arena_bufs[di] = buf;
+         total_arena_bytes += ggml_backend_buffer_get_size(buf);
+         LLAMA_LOG_INFO("%s: device %d arena: %.2f MiB\n", __func__, g_moe_devices[di], ggml_backend_buffer_get_size(buf)/1048576.0);

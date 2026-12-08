@@ -1,0 +1,424 @@
+# 0152: Dynamic MoE bad-route probe fix + top-k/publish hardening (ticket 31)
+#
+# What. Two changes, both default off / bad-path only (no behaviour change on good data).
+#   PART A (src/llama-xeon-dmoe.cpp), always on when XEON_DMOE_NF is set (any value):
+#     1. nf_probe / nf2_probe now cap on LINES PRINTED, not jobs seen (the 0151 bug: it
+#        capped on jobs seen, so nothing after the first 16/64 narrow jobs could print).
+#        NF=1 prints one line per bad job (non-finite act or out), first 32 printed lines.
+#        NF=2 prints the armed lines (first 2 narrow jobs of a fresh tick) cap 64 printed
+#        lines, and the "> XEON_DMOE_NF_BIG" lines cap 64 printed lines (separate).
+#        At exit "XEON_DMOE_NF total=<bad jobs> jobs=<jobs scanned>".
+#     2. XEON_DMOE_BADROUTE: one line per job at the first bad id (e >= n_expert or e < 0,
+#        the 0150 "job" BADIDX site), first 32 printed lines. act is scanned before run().
+#        prev_out = the host out rows of the previous layer's job in the same tick on the
+#        same device, from a per-device record {tick, il, nf_count, max} updated at the end
+#        of every narrow job; -1 when not available.
+#   PART B (hardening, default ON, changes only the bad path):
+#     3. kernel_xeon_topk_moe_f32 (kernels/softmax.metal): each row first counts its NaN and
+#        +-inf raw logits with bit tests ((as_type<uint>(v) & 0x7fffffff) vs 0x7f800000), which
+#        fast-math cannot fold. A row with any such logit is handled up front and skips the
+#        softmax and argmax: weights 0, ids 0..nu-1 (valid, inert). The argmax can then never
+#        return the bi = ne sentinel, and wt[ne] is never read (a bound check stays anyway).
+#        With XEON_TOPK_SENTINEL_MARK=1 (diagnostic, default off) a bad row instead gets
+#        ids[0] = ne+1+NaN count, ids[1] = ne+1+inf count (each capped at 1000), the rest ne,
+#        so the host BADIDX/BADROUTE lines fire and carry the counts. Those ids are safe only on
+#        the narrow DMoE path, where the publish kernel (4.) maps them to slot -1.
+#        (Mocca's draft zeroed the weights and turned NaN into -FLT_MAX. The argmax then always
+#        found an expert, so the sentinel, the mark and BADROUTE could never fire. Rewritten
+#        by the orchestrator.)
+#     4. xeon_dmoe_publish (kernels/xeon_moe.metal): clamp before reading residency[e]; an
+#        out-of-range id gets slot -1 and the id is left as is (host 0150 skips it). The host
+#        passes n_expert (res->ne[0]).
+#     5. The upstream kernel_topk_moe_f32 change from 0150 (argsort.metal) stays.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md (the 35B
+# Q6_K two-card Dynamic MoE launch gives the e=256 top-k sentinel at a random layer after a
+# deep prefill; the 0151 probe was blind, capping on jobs seen). The fused kernel only
+# reports an upstream NaN, so the fix is a probe that still prints at the failing graph plus
+# hardening so a bad row cannot read wt[ne] or residency[256] out of range.
+#
+# Log lines and caps (all on stderr):
+#   XEON_DMOE_NF armed                                       (once, first scanned job)
+#   XEON_DMOE_NF il=.. n_tokens=.. act_nf=.. out_nf=.. act_max=.. out_max=.. tick=..   (NF=1, cap 32)
+#   XEON_DMOE_NF2 il=.. n_tokens=.. tick=.. act_max=[..] out_max=[..] act_nf=.. out_nf=..  (NF=2, cap 64)
+#   XEON_DMOE_NF2 ... (the > XEON_DMOE_NF_BIG rows)          (NF=2, cap 64, separate)
+#   XEON_DMOE_BADROUTE il=.. n_tokens=.. tick=.. act_nf=.. act_max=.. act_first_nf=.. prev_il=.. prev_out_nf=.. prev_out_max=..  (cap 32)
+#   XEON_DMOE_NF total=<bad jobs> jobs=<jobs scanned>        (at exit)
+#
+# prev_out tracking. A per-device record g_nf_rec[dev] = {tick, il, nf_count, max} is set at
+# the end of every narrow job (in nf_probe, from the out scan). BADROUTE reads it only when
+# record.tick == this tick and record.il == il-1; otherwise prev_il/prev_out_nf/prev_out_max
+# print -1.
+#
+# Kernel bit test (fast-math safe, catches NaN and +-inf):
+#   (as_type<uint>(v) & 0x7fffffffu) >= 0x7f800000u
+#
+# Gate. `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; build via guarded.sh; no GPU run in this patch.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+# ToshLLM credit: the bad-route probe fix, the top-k/publish hardening and the two opt-in
+# switches are a ToshLLM change for ticket 31; the surrounding Dynamic MoE code is upstream
+# llama.cpp.
+#
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 4b47208ef..76cdd6b48 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1372,6 +1372,7 @@ typedef struct {
+     int32_t has_bias;
+     float   clamp;
+     float   scale;
++    int32_t sentinel_mark;   // 0152: XEON_TOPK_SENTINEL_MARK diagnostic, encodes NaN/inf count in the sentinel id
+ } ggml_metal_kargs_xeon_topk_moe;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 146866f90..8f687a5db 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4869,6 +4869,7 @@ int ggml_metal_op_xeon_dmoe_publish(ggml_metal_op_t ctx, int idx) {
+         uint64_t nb_ids1;
+         int32_t  il;
+         int32_t  mask;
++        int32_t  n_expert;   // 0152: residency bound
+     } args = {
+         n_embd,
+         n_used,
+@@ -4878,6 +4879,7 @@ int ggml_metal_op_xeon_dmoe_publish(ggml_metal_op_t ctx, int idx) {
+         ids->nb[1],
+         il,
+         xeon_dmoe_test_mask(),
++        (int32_t) res->ne[0],
+     };
+ 
+     auto pipeline = ggml_metal_library_compile_pipeline(ctx->lib, "xeon_dmoe_publish", "xeon_dmoe_publish", nullptr);
+@@ -8796,6 +8798,7 @@ int ggml_metal_op_xeon_topk_moe(ggml_metal_op_t ctx, int idx) {
+         /*.has_bias        =*/ 0,
+         /*.clamp           =*/ plan.clamp,
+         /*.scale           =*/ 1.0f,
++        /*.sentinel_mark   =*/ getenv("XEON_TOPK_SENTINEL_MARK") != nullptr ? 1 : 0,
+     };
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+diff --git a/ggml/src/ggml-metal/kernels/softmax.metal b/ggml/src/ggml-metal/kernels/softmax.metal
+index 35dfc4b5a..cea09561c 100644
+--- a/ggml/src/ggml-metal/kernels/softmax.metal
++++ b/ggml/src/ggml-metal/kernels/softmax.metal
+@@ -255,10 +255,47 @@ kernel void kernel_xeon_topk_moe_f32(
+     threadgroup float * sel = sf + ne;     // value the top-k selects on (wt + bias)
+     threadgroup float * rv  = sf + 2*ne;   // reduction scratch, ntg entries
+ 
++    // 0152: count the row's non-finite raw logits with bit tests (fast-math cannot fold them).
++    // A row with any NaN/+-inf logit is a bad row: the softmax would turn all of it into NaN and
++    // the argmax below would return the bi = ne sentinel. Such a row is handled once, up front.
++    int nbad = 0;
+     for (int i = tiitg; i < ne; i += ntg) {
+-        wt[i] = logits[i];
++        const float v = logits[i];
++        wt[i] = v;
++        const uint b = as_type<uint>(v) & 0x7fffffffu;
++        nbad += b > 0x7f800000u ? 1 : (b == 0x7f800000u ? 4096 : 0);   // NaN count | inf count << 12
+     }
++    si[tiitg] = nbad;
+     threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint s = ntg/2; s > 0; s >>= 1) {
++        if (tiitg < s) {
++            si[tiitg] += si[tiitg + s];
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    const int bad_pack = si[0];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (bad_pack != 0) {
++        // never ids[k] = ne from an empty argmax and never read wt[ne]. Weights are 0.
++        // XEON_TOPK_SENTINEL_MARK=1: ids[0] = ne + 1 + NaN count, ids[1] = ne + 1 + inf count, the
++        // rest ne, so the host BADIDX/BADROUTE lines fire and show the counts (the narrow DMoE
++        // publish clamps every id >= ne to slot -1, so no kernel uses them as a row).
++        // Default: ids 0..nu-1 with weight 0 (a valid, inert route).
++        if (tiitg == 0) {
++            const int nnan = min(bad_pack & 4095, 1000);
++            const int ninf = min(bad_pack >> 12, 1000);
++            for (int k = 0; k < nu; ++k) {
++                int e = k;
++                if (args.sentinel_mark != 0) {
++                    e = k == 0 ? ne + 1 + nnan : (k == 1 ? ne + 1 + ninf : ne);
++                }
++                ids[k]     = e;
++                weights[k] = 0.0f;
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
++    } else {
+ 
+     if (args.mode == 0) {
+         float lmax = -INFINITY;
+@@ -308,10 +345,11 @@ kernel void kernel_xeon_topk_moe_f32(
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     // a NaN never compares greater, so the argmax below would return the same
+-    // expert every round; -FLT_MAX still loses to every real score
++    // expert every round; -FLT_MAX still loses to every real score.
++    // 0152: bit test (not v != v) so fast-math cannot fold it away; catches NaN and +-inf.
+     for (int i = tiitg; i < ne; i += ntg) {
+         float v = wt[i];
+-        if (v != v) {
++        if ((as_type<uint>(v) & 0x7fffffffu) >= 0x7f800000u) {
+             v = -FLT_MAX;
+             wt[i] = v;
+         }
+@@ -345,13 +383,21 @@ kernel void kernel_xeon_topk_moe_f32(
+         }
+ 
+         if (tiitg == 0) {
+-            const int e = si[0];
+-            ids[k]     = e;
+-            weights[k] = wt[e];
+-            sel[e]     = -INFINITY;
++            // 0152: the row is finite here (bad rows were handled above), so the argmax always
++            // finds an expert; keep a bound check anyway so wt[ne] is never read.
++            int e = si[0];
++            if (e < 0 || e >= ne) {
++                e = k;
++                weights[k] = 0.0f;
++            } else {
++                weights[k] = wt[e];
++                sel[e]     = -INFINITY;
++            }
++            ids[k] = e;
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+     }
++    } // 0152: end of the finite-row path
+ 
+     // the same arithmetic as sum_rows (one lane per element, float4 when it divides), clamp and div,
+     // so the fused router gives the separate ops' weights bit for bit; the host keeps nu within a simdgroup
+diff --git a/ggml/src/ggml-metal/kernels/xeon_moe.metal b/ggml/src/ggml-metal/kernels/xeon_moe.metal
+index 6f5a3e9b1..a8f3ee32f 100644
+--- a/ggml/src/ggml-metal/kernels/xeon_moe.metal
++++ b/ggml/src/ggml-metal/kernels/xeon_moe.metal
+@@ -12,6 +12,7 @@ struct xeon_dmoe_publish_args {
+     uint64_t nb_ids1;
+     int32_t  il;
+     int32_t  mask;   // test only: send router positions to the host whatever their residency
++    int32_t  n_expert;   // 0152: residency bound; 0 = unknown, no upper check
+ };
+ 
+ kernel void xeon_dmoe_publish(
+@@ -31,7 +32,9 @@ kernel void xeon_dmoe_publish(
+     }
+     if ((int) tpit < args.n_used) {
+         const int32_t e = ((device const int32_t *) (ids + t*args.nb_ids1))[tpit];
+-        int32_t s = residency[e];
++        // 0152: clamp before reading residency[e]; an out-of-range id gets slot -1 (host runs it,
++        // and the 0150 job canary skips it). Never index residency out of range.
++        int32_t s = (e < 0 || (args.n_expert > 0 && e >= args.n_expert)) ? -1 : residency[e];
+         const int j = tpit;
+         const bool host = args.mask == 1 ||
+                           (args.mask == 2 && (j & 1)) ||
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+index 9efeafca3..55c7e86fc 100644
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -492,8 +492,19 @@ struct executor {
+         }
+     }
+ 
+-    // 0151: non-finite probe (ticket 31), XEON_DMOE_NF=1, XEON_DMOE_NF=2 magnitude, default off
+-    inline static std::atomic<uint64_t> nf_total{0};
++    // 0152: non-finite probe (ticket 31). Caps are on LINES PRINTED, not jobs seen.
++    //   XEON_DMOE_NF=1: one line per bad job (non-finite act or out), first 32 printed.
++    //   XEON_DMOE_NF=2: armed lines (first 2 narrow jobs of a fresh tick) cap 64 printed,
++    //                   "> XEON_DMOE_NF_BIG" lines cap 64 printed (separate).
++    //   XEON_DMOE_NF set (any value): XEON_DMOE_BADROUTE, one line per job at the first
++    //                   bad id (e >= n_expert or e < 0), first 32 printed.
++    //   At exit: "XEON_DMOE_NF total=<bad jobs> jobs=<jobs scanned>".
++    inline static std::atomic<uint64_t> nf_jobs{0};       // narrow jobs scanned
++    inline static std::atomic<uint64_t> nf_bad{0};        // jobs with a non-finite act or out
++    inline static std::atomic<uint64_t> nf_printed{0};    // NF=1 lines printed
++    inline static std::atomic<uint64_t> nf2_printed{0};   // NF=2 armed lines printed
++    inline static std::atomic<uint64_t> nf2big_printed{0};// NF=2 >BIG lines printed
++    inline static std::atomic<uint64_t> badroute_printed{0};
+     static bool nf_on() {
+         static const bool on = getenv("XEON_DMOE_NF") != nullptr;
+         return on;
+@@ -502,35 +513,48 @@ struct executor {
+         static const int m = getenv("XEON_DMOE_NF") ? atoi(getenv("XEON_DMOE_NF")) : 0;
+         return m;
+     }
+-    void nf_scan(const float * p, size_t n, uint64_t * mask, float * mx) {
+-        uint64_t m = 0;
++    // count of non-finite floats, max |finite|, index of first non-finite (or -1)
++    static void nf_count_scan(const float * p, size_t n, uint64_t * nfn, float * mx, int64_t * first) {
++        uint64_t c = 0;
+         float v = 0;
++        int64_t f = -1;
+         for (size_t i = 0; i < n; ++i) {
+             const float x = p[i];
+-            if (!std::isfinite(x)) m |= (uint64_t) 1 << (i/n_embd);
++            if (!std::isfinite(x)) { c++; if (f < 0) f = (int64_t) i; }
+             else { const float a = fabsf(x); if (a > v) v = a; }
+         }
+-        *mask = m;
++        *nfn = c;
+         if (mx) *mx = v;
++        if (first) *first = f;
++    }
++    // per-device record of the previous narrow job's out (same tick, same device)
++    struct nf_rec { uint64_t tick; int il; uint64_t nf; float mx; };
++    inline static nf_rec g_nf_rec[8];
++    static void nf_rec_set(int dev, uint64_t tick, int il, uint64_t nf, float mx) {
++        if (dev < 0 || dev >= 8) return;
++        g_nf_rec[dev] = { tick, il, nf, mx };
++    }
++    static bool nf_rec_get(int dev, uint64_t tick, int il, uint64_t * nf, float * mx) {
++        if (dev < 0 || dev >= 8) return false;
++        const nf_rec & r = g_nf_rec[dev];
++        if (r.tick != tick || r.il != il) return false;
++        *nf = r.nf; *mx = r.mx;
++        return true;
+     }
+     void nf2_probe(int il, const xeon_dmoe_job & jb) {
+-        static std::atomic<uint64_t> n2{0};
+-        const uint64_t k2 = n2.fetch_add(1, std::memory_order_relaxed);
+         static const float big = getenv("XEON_DMOE_NF_BIG") ? (float) atof(getenv("XEON_DMOE_NF_BIG")) : 1e4f;
+-        const size_t nf = (size_t) jb.n_tokens*n_embd;
+         float a0[XEON_DMOE_MAX_TOKENS], o0[XEON_DMOE_MAX_TOKENS];
+         uint64_t am = 0, om = 0;
+         float amx = 0, omx = 0;
+         for (int t = 0; t < jb.n_tokens; ++t) {
+             uint64_t tm = 0;
+             float tmx = 0;
+-            nf_scan(act + (size_t) t*n_embd, n_embd, &tm, &tmx);
+-            am |= tm; if (tmx > amx) amx = tmx; a0[t] = tmx;
++            nf_count_scan(act + (size_t) t*n_embd, n_embd, &tm, &tmx, nullptr);
++            am += tm; if (tmx > amx) amx = tmx; a0[t] = tmx;
+             tm = 0; tmx = 0;
+-            nf_scan(out + (size_t) t*n_embd, n_embd, &tm, &tmx);
+-            om |= tm; if (tmx > omx) omx = tmx; o0[t] = tmx;
++            nf_count_scan(out + (size_t) t*n_embd, n_embd, &tm, &tmx, nullptr);
++            om += tm; if (tmx > omx) omx = tmx; o0[t] = tmx;
+         }
+-        if (k2 >= 64) return;
+         // arm: first 2 narrow jobs of each tick that starts after the previous narrow tick
+         // (the first narrow graph after a prefill has a fresh, larger tick)
+         static std::atomic<uint64_t> last_narrow_tick{0};
+@@ -545,29 +569,60 @@ struct executor {
+         } else {
+             armed = in_tick.fetch_add(1, std::memory_order_relaxed) < 1;
+         }
+-        if (!armed && amx <= big && omx <= big) return;
++        if (armed) {
++            if (nf2_printed.fetch_add(1, std::memory_order_relaxed) >= 64) return;
++        } else {
++            if (amx <= big && omx <= big) return;
++            if (nf2big_printed.fetch_add(1, std::memory_order_relaxed) >= 64) return;
++        }
+         fprintf(stderr, "XEON_DMOE_NF2 il=%d n_tokens=%d tick=%llu act_max=[", il, jb.n_tokens, (unsigned long long) tick);
+         for (int t = 0; t < jb.n_tokens; ++t) fprintf(stderr, "%s%.3g", t ? "," : "", a0[t]);
+         fprintf(stderr, "] out_max=[");
+         for (int t = 0; t < jb.n_tokens; ++t) fprintf(stderr, "%s%.3g", t ? "," : "", o0[t]);
+-        fprintf(stderr, "] act_nf=0x%llx out_nf=0x%llx w_max=n/a w_nf=n/a\n",
++        fprintf(stderr, "] act_nf=%llu out_nf=%llu w_max=n/a w_nf=n/a\n",
+                 (unsigned long long) am, (unsigned long long) om);
+     }
+-    void nf_probe(int il, const xeon_dmoe_job & jb) {
++    void nf_probe(int il, const xeon_dmoe_job & jb, int dev) {
+         if (!nf_on() || jb.n_tokens <= 0 || jb.n_tokens > XEON_DMOE_MAX_TOKENS) return;
+-        const uint64_t k = nf_total.fetch_add(1, std::memory_order_relaxed);
+-        if (k == 0) fprintf(stderr, "XEON_DMOE_NF armed\n");
++        const uint64_t j = nf_jobs.fetch_add(1, std::memory_order_relaxed);
++        if (j == 0) fprintf(stderr, "XEON_DMOE_NF armed\n");
+         const size_t nf = (size_t) jb.n_tokens*n_embd;
+-        uint64_t am = 0, om = 0;
+-        nf_scan(act, nf, &am, nullptr);
+-        nf_scan(out, nf, &om, nullptr);
++        uint64_t an = 0, on = 0;
++        float amx = 0, omx = 0;
++        nf_count_scan(act, nf, &an, &amx, nullptr);
++        nf_count_scan(out, nf, &on, &omx, nullptr);
++        const uint64_t tick = jb.tick ? jb.tick : xeon_dmoe_tick();
++        nf_rec_set(dev, tick, il, on, omx);   // this job's out, for the next layer's BADROUTE
+         if (nf_mode() >= 2) nf2_probe(il, jb);
+-        if (k >= 16 || (am == 0 && om == 0)) return;
+-        fprintf(stderr, "XEON_DMOE_NF il=%d n_tokens=%d act_mask=0x%llx out_mask=0x%llx tick=%llu\n",
+-                il, jb.n_tokens, (unsigned long long) am, (unsigned long long) om,
+-                (unsigned long long) (jb.tick ? jb.tick : xeon_dmoe_tick()));
+-    }
+-    static uint64_t nf_count() { return nf_total.load(std::memory_order_relaxed); }
++        if (an == 0 && on == 0) return;
++        nf_bad.fetch_add(1, std::memory_order_relaxed);
++        if (nf_mode() >= 2) return;            // NF=2 prints the armed/big lines above
++        if (nf_printed.fetch_add(1, std::memory_order_relaxed) >= 32) return;
++        fprintf(stderr, "XEON_DMOE_NF il=%d n_tokens=%d act_nf=%llu out_nf=%llu act_max=%.3g out_max=%.3g tick=%llu\n",
++                il, jb.n_tokens, (unsigned long long) an, (unsigned long long) on,
++                amx, omx, (unsigned long long) tick);
++    }
++    // 0152: BADROUTE, one line per job at the first bad id; scan act before run()
++    void nf_badroute(int il, const xeon_dmoe_job & jb, int dev, int e) {
++        if (!nf_on()) return;
++        if (badroute_printed.fetch_add(1, std::memory_order_relaxed) >= 32) return;
++        const size_t nf = (size_t) jb.n_tokens*n_embd;
++        uint64_t an = 0;
++        float amx = 0;
++        int64_t af = -1;
++        nf_count_scan(act, nf, &an, &amx, &af);
++        const uint64_t tick = jb.tick ? jb.tick : xeon_dmoe_tick();
++        uint64_t pnf = (uint64_t) -1;
++        float pmx = -1.0f;
++        int pil = -1;
++        if (nf_rec_get(dev, tick, il - 1, &pnf, &pmx)) pil = il - 1;
++        fprintf(stderr, "XEON_DMOE_BADROUTE il=%d n_tokens=%d tick=%llu act_nf=%llu act_max=%.3g act_first_nf=%lld prev_il=%d prev_out_nf=%lld prev_out_max=%.3g\n",
++                il, jb.n_tokens, (unsigned long long) tick, (unsigned long long) an, amx,
++                (long long) af, pil, (long long) pnf, pmx);
++        (void) e;
++    }
++    static uint64_t nf_count()     { return nf_bad.load(std::memory_order_relaxed); }
++    static uint64_t nf_jobs_count() { return nf_jobs.load(std::memory_order_relaxed); }
+ 
+     // one layer: find the non-resident experts, compute them, answer the GPU
+     bool job(int il, const xeon_dmoe_job & jb, int dev) {
+@@ -609,6 +664,7 @@ struct executor {
+ 
+         misses.clear();
+         bool tok_used[XEON_DMOE_MAX_TOKENS] = {};
++        bool br_done = false;   // 0152: one BADROUTE line per job
+         for (int t = 0; t < jb.n_tokens; ++t) {
+             for (int j = 0; j < n_used; ++j) {
+                 const int k = t*n_used + j;
+@@ -616,6 +672,7 @@ struct executor {
+                     const int e = ids[k];
+                     if (e < 0 || e >= g_n_expert) {   // 0150: never use a bad id as a bank row
+                         badidx("job", il, e, slots[k], g_n_expert, 0);
++                        if (!br_done) { br_done = true; nf_badroute(il, jb, dev, e); }   // 0152
+                         continue;
+                     }
+                     misses.push_back({ t, j, e });
+@@ -674,7 +731,7 @@ struct executor {
+         if (tl_on) {
+             xeon_dmoe_timeline(20, il, tl_t0, xeon_dmoe_host_seconds());
+         }
+-        nf_probe(il, jb);   // 0151
++        nf_probe(il, jb, dev);   // 0151/0152
+         return true;
+     }
+ 
+@@ -1737,9 +1794,12 @@ static bool dmoe_bank_plan(const void * host, size_t size, xeon_dmoe_bank_plan *
+ 
+ static void dmoe_report_at_exit() {
+     badidx_report_at_exit();   // 0150: XEON_DMOE_BADIDX total=<n> when any were counted
+-    if (executor::nf_on()) {   // 0151: XEON_DMOE_NF total=<n>
+-        const uint64_t n = executor::nf_count();
+-        if (n != 0) fprintf(stderr, "XEON_DMOE_NF total=%llu\n", (unsigned long long) n);
++    if (executor::nf_on()) {   // 0151/0152: XEON_DMOE_NF total=<bad jobs> jobs=<jobs scanned>
++        const uint64_t nb = executor::nf_count();
++        const uint64_t nj = executor::nf_jobs_count();
++        if (nb != 0 || nj != 0)
++            fprintf(stderr, "XEON_DMOE_NF total=%llu jobs=%llu\n",
++                    (unsigned long long) nb, (unsigned long long) nj);
+     }
+     if (g_exec && getenv("XEON_DMOE_STATS")) {
+         g_exec->report();

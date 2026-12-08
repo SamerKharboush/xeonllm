@@ -1,0 +1,129 @@
+# 0155: the expert budget keeps a floor for the window server on a card that drives a display (ticket 31)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# What.
+# - ggml-metal-device.m: at device init, a card with isHeadless == NO gets a display floor,
+#   XEON_DMOE_DISPLAY_FLOOR_MIB (default 1712; 0 = off), measured against its fixed working set
+#   (recommendedMaxWorkingSetSize: 6144 MiB on a D700). A headless card gets none.
+# - xeon-moe/xeon-dmoe.cpp: every free-VRAM figure the plan and the expert budget read for that card
+#   (xeon_dmoe_vram_dev and the live xeon_vram_read) is capped at working set - floor (4432 MiB by
+#   default). The cap is logged once.
+# - src/llama-xeon-dmoe.cpp: a card that holds expert layers with quota 0 now stops mixed execution.
+#   Before, it was skipped in the minimum and then allocated the other card's quota.
+#
+# Why. The arena was sized from the instantaneous free VRAM. On the display card that figure includes
+# memory the window server has handed back for the moment. The window server's memory is not counted
+# in the driver's in-use figure either, so free + in use is not a fixed size: 5455-6111 MiB was seen on
+# card 0 on 2026-12-07.
+# - Card 0 arenas of 1240-1843 MiB, sized while the display held little, failed 4/4. The router input
+#   of a card-0 layer was NaN, coming from attention, not from the experts.
+# - Arenas of 155-982 MiB were clean 34/34.
+# - Every historic first-bad layer is on card 0, and card 1 alone never failed.
+# - 1 Hz IOKit trace: both cards fill during a deep prefill.
+# The cap holds card 0's arena near 570-620 MiB on the 35B Q6_K whatever the display holds. Prompt and
+# decode speed show no difference across arenas of 155-982 MiB (ticket 31, 2026-12-07).
+#
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2270,7 +2270,19 @@
+                 // taken for every process, since mixed execution can be chosen after the device starts
+                 {
+                     xeon_dmoe_set_private_query(ggml_metal_private_bytes);
++                    // ticket 31: a card driving a display keeps XEON_DMOE_DISPLAY_FLOOR_MIB (default 1712,
++                    // 0 = off) of its fixed working set (recommendedMaxWorkingSetSize, 6144 MiB on a D700)
++                    // for the window server, so its free figure is capped at 4432 MiB; a headless card
++                    // keeps none
++                    size_t disp_floor = 0;
++                    const size_t disp_size = (size_t) dev->mtl_device.recommendedMaxWorkingSetSize;
++                    if (!dev->mtl_device.isHeadless) {
++                        const char * fl = getenv("XEON_DMOE_DISPLAY_FLOOR_MIB");
++                        disp_floor = (size_t) (fl ? atoll(fl) : 1712) << 20;
++                    }
++                    xeon_dmoe_set_display_floor(device, disp_floor, disp_size);
+                     if (g_vram_dev == nil) {
++                        xeon_dmoe_set_display_floor(-1, disp_floor, disp_size);
+                         g_vram_dev = dev->mtl_device;
+                         xeon_dmoe_set_vram_query(ggml_metal_vram_query);
+                     }
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -2387,8 +2387,10 @@
+ 
+         // Global quota is the minimum across devices (uniform slots per layer)
+         quota = n_expert;
+-        for (int q : quota_per_dev) {
+-            if (q > 0) quota = std::min(quota, q);
++        for (size_t di = 0; di < quota_per_dev.size(); ++di) {
++            // ticket 31: a card that holds expert layers but has no room for one slot per layer
++            // stops mixed execution; skipping it made that card allocate the other card's quota
++            if (per_expert_per_dev[di] > 0 || quota_per_dev[di] > 0) quota = std::min(quota, quota_per_dev[di]);
+         }
+         if (quota < 1) {
+             throw std::runtime_error("XEON_DMOE_CACHE_MIB: the cache is smaller than one expert per layer on at least one device");
+--- a/xeon-moe/xeon-dmoe.cpp
++++ b/xeon-moe/xeon-dmoe.cpp
+@@ -271,12 +271,38 @@
+ static size_t g_vram_free = 0, g_vram_total = 0;
+ static size_t g_vram_dev_free[8]  = { 0 };
+ static size_t g_vram_dev_total[8] = { 0 };
++static size_t g_vram_dev_floor[8] = { 0 };
++static size_t g_vram_dev_size[8]  = { 0 };
++static size_t g_vram_query_floor  = 0;
++static size_t g_vram_query_size   = 0;
++void xeon_dmoe_set_display_floor(int index, size_t floor_bytes, size_t size_bytes) {
++    if (index < 0) { g_vram_query_floor = floor_bytes; g_vram_query_size = size_bytes; return; }
++    if (index < 8) { g_vram_dev_floor[index] = floor_bytes; g_vram_dev_size[index] = size_bytes; }
++}
++// the most a display card's budget may treat as free: what the window server gave back for now
++// returns when it redraws, and an arena sized into it over-commits the card (ticket 31: NaN in
++// card 0's layers once its arena passed ~1.2 GB; the headless card never failed)
++static size_t xeon_display_cap(size_t free_b, size_t total, size_t floor_b, int index) {
++    if (floor_b == 0 || total == 0) return free_b;
++    const size_t cap = total > floor_b ? total - floor_b : 0;
++    if (free_b > cap) {
++        static bool logged[9] = { false };
++        bool & l = logged[index < 0 ? 8 : (index < 8 ? index : 8)];
++        if (!l) {
++            l = true;
++            fprintf(stderr, "xeon_vram: device %d drives a display: free %zu MiB capped at %zu MiB (working set %zu - display floor %zu)\n",
++                    index, free_b >> 20, cap >> 20, total >> 20, floor_b >> 20);
++        }
++        return cap;
++    }
++    return free_b;
++}
+ void xeon_dmoe_set_vram(size_t free_at_start, size_t total) {
+     if (g_vram_total == 0) { g_vram_free = free_at_start; g_vram_total = total; }
+ }
+ void xeon_dmoe_set_vram_dev(int index, size_t free_at_start, size_t total) {
+     if (index >= 0 && index < 8 && g_vram_dev_total[index] == 0) {
+-        g_vram_dev_free[index]  = free_at_start;
++        g_vram_dev_free[index]  = xeon_display_cap(free_at_start, g_vram_dev_size[index], g_vram_dev_floor[index], index);
+         g_vram_dev_total[index] = total;
+     }
+ }
+@@ -325,7 +351,7 @@
+         fprintf(stderr, "xeon_vram: driver reports %lld MiB free, %lld MiB are not in use; using the latter\n",
+                 (long long) (mf >> 20), (long long) (free_now >> 20));
+     }
+-    *vfree = (size_t) free_now;
++    *vfree = xeon_display_cap((size_t) free_now, g_vram_query_size, g_vram_query_floor, -1);
+     *total = (size_t) size;
+     return true;
+ }
+--- a/xeon-moe/xeon-dmoe.h
++++ b/xeon-moe/xeon-dmoe.h
+@@ -81,6 +81,11 @@
+ bool xeon_dmoe_vram(size_t * free_at_start, size_t * total);
+ // Per-device VRAM (for multi-GPU). Index matches the Metal backend's device order.
+ void xeon_dmoe_set_vram_dev(int index, size_t free_at_start, size_t total);
++// ticket 31: a card that drives a display keeps floor bytes for the window server; every free-VRAM
++// figure the plan and the expert budget read for it is capped at size_bytes - floor, where size_bytes
++// is the card's fixed working-set size (free + in use is not fixed: the window server's memory is not
++// counted as in use). index -1 = the device behind the live query (xeon_vram_read).
++void xeon_dmoe_set_display_floor(int index, size_t floor_bytes, size_t size_bytes);
+ bool xeon_dmoe_vram_dev(int index, size_t * free_at_start, size_t * total);
+ // The driver's live counters (free, and in use by every process), set by the GPU backend.
+ void xeon_dmoe_set_vram_query(bool (*fn)(int64_t * vfree, int64_t * vused));

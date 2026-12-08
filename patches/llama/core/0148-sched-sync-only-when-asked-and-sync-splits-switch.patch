@@ -1,0 +1,77 @@
+# 0148: sched syncs a split only when the callback asks, plus XEON_SCHED_SYNC_SPLITS
+#
+# What. ggml/src/ggml-backend.cpp, ggml_backend_sched_compute_splits: in the callback
+# branch the per-range ggml_backend_synchronize(split_backend) now runs only when the
+# ask phase returned true (need). When need is false the range loop already extended j1
+# to the end of the split, so the whole split is submitted async like the no-callback
+# branch. New opt-in switch XEON_SCHED_SYNC_SPLITS=1 (read once into a static) adds one
+# ggml_backend_synchronize(split_backend) after each split's compute in BOTH branches,
+# before the next split; when on it logs once to stderr
+#   "xeon-sched: sync after every split (XEON_SCHED_SYNC_SPLITS=1)".
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md: the
+# 35B Q6_K two-card Dynamic MoE launch intermittently produces non-finite logits and
+# stray tokens. The 0147 XEON_GUARD_TRACE engine hides it by running every split
+# synchronously; this patch keeps that trace unarmed (timing-neutral) and gives an A/B
+# switch that forces per-split sync without the trace, to tell a cross-card async race
+# from a real value bug.
+#
+# Design. Two small edits, no new file. The callback-branch sync is gated on the
+# existing need flag; the switch is a static const bool like the other getenv switches
+# in this file (XEON_OFFLOAD_MOE, XEON_MOE_PROFILE). Default off: no behaviour change.
+#
+# Opt-in. XEON_SCHED_SYNC_SPLITS=1 (default off).
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2001,7 +2001,14 @@
+         // XEON_MOE_PROFILE: dump the first splits once, to map which ops run where
+         static int xeon_split_dump = -1;
+         if (xeon_split_dump < 0) {
+             const char * v = getenv("XEON_MOE_PROFILE");
+             xeon_split_dump = (v && v[0] == '1') ? 90 : 0;
+         }
++        // 0148: XEON_SCHED_SYNC_SPLITS=1 syncs after every split (A/B for ticket 31)
++        static const bool xeon_sync_splits = getenv("XEON_SCHED_SYNC_SPLITS") != nullptr;
++        static bool xeon_sync_splits_logged = false;
++        if (xeon_sync_splits && !xeon_sync_splits_logged) {
++            xeon_sync_splits_logged = true;
++            GGML_LOG_INFO("xeon-sched: sync after every split (XEON_SCHED_SYNC_SPLITS=1)\n");
++        }
+         if (xeon_split_dump > 0) {
+@@ -2324,20 +2331,27 @@
+                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                 if (ec != GGML_STATUS_SUCCESS) {
+                     return ec;
+                 }
+ 
+                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+-                ggml_backend_synchronize(split_backend);
++                if (need) {
++                    ggml_backend_synchronize(split_backend);
++                }
+ 
+                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                     break;
+                 }
+ 
+                 j0 = j1;
+             }
+         }
+ 
++        // 0148: XEON_SCHED_SYNC_SPLITS=1: sync after every split, both branches
++        if (xeon_sync_splits) {
++            ggml_backend_synchronize(split_backend);
++        }
++
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }

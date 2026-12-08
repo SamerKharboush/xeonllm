@@ -1,0 +1,419 @@
+# 0150: Dynamic MoE out-of-range index canaries, skip + count, opt-in abort
+#
+# What. The Dynamic MoE decode path (src/llama-xeon-dmoe.cpp) uses expert, slot and layer
+# indexes without a range check. A crash report (llama-server-2026-12-06-023409.ips, ticket 31)
+# shows the policy thread dereferencing a "tensor pointer" that held the int32 pair (11,28) at
+# +0x40 (ggml_tensor nb[2]): an il or slot index out of range, or a wild index, made the policy
+# read layers[il]->arena_* / (*banks)[il].gate / slots[il*Q+s] / free_list[-1] / vplan[-1].
+# This patch adds a canary at each site: an id outside its valid range ([0,n_expert) for experts,
+# [-1,Q) for an observed slot, [0,n_layer) for il, [0,Q) for a promo slot) is SKIPPED (never used
+# as an index) and counted. Valid data behaves exactly as before.
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md (the 35B Q6_K
+# two-card Dynamic MoE launch intermittently produces non-finite logits and stray tokens; a
+# memory-safety bug writing int32 pairs fits the garbage text and the NaN). o.e = -1 wraps the
+# stage-1 key and writes score[-1]/last_tick[-1]; stage 4 then decodes il = -1.
+#
+# Sites (each prints one stderr line per bad id, counted):
+#   stage1  policy stage 1: o.e must be [0,n_expert); observed o.slot must be < Q
+#   observe observe_cb: il must be [0,n_layer)
+#   job     executor job(): ids[k] must be [0,n_expert) before it becomes a bank row in run()
+#   stage4  policy stage 4: a decoded il from a key must be [0,n_layer) or the candidate drops
+#   promo-a ggml-metal-context.m compact upload: promo slot must be < Q
+#   promo-b ggml-metal-context.m bank upload: promo slot must be < Q
+# Log line (first 50 per process, then every 1000th):
+#   XEON_DMOE_BADIDX <site> il=<il> e=<e> slot=<s> n_expert=<n> Q=<Q>
+# At exit, if any were counted:
+#   XEON_DMOE_BADIDX total=<n>
+#
+# Switches (default off, no behaviour change when unset).
+#   XEON_DMOE_BADIDX_ABORT=1 -> after printing the line, fflush(stderr) and abort(), for a crash
+#     report at the writer.
+#
+# Metal promo loops take Q (slots per layer) through struct xeon_dmoe_bank_plan (new field Q, set
+# in dmoe_bank_plan; 0 = unknown -> no upper check).
+#
+# kernel_topk_moe_f32 (ggml/src/ggml-metal/kernels/argsort.metal): a non-finite logit is now
+# -FLT_MAX (isfinite(v) ? v : -FLT_MAX) and a negative expert id is never stored (fall back to the
+# lowest valid index not yet chosen, or 0). Audit of the other MoE top-k kernels: the 35B
+# qwen3moe/ornith path uses kernel_xeon_topk_moe_f32 (kernels/softmax.metal) via
+# ggml_metal_op_xeon_topk_moe (ggml-metal-ops.cpp ~608/~744), which already maps NaN to -FLT_MAX
+# and initialises its argmax index to ne (always overwritten to a valid index because
+# -FLT_MAX > -INFINITY), so it never yields a negative id; kernel_top_k_f32_i32 (argsort.metal)
+# stores (int32_t)i with i in [0,ncols) and is never negative. kernel_topk_moe_f32 (argsort.metal,
+# the GGML_METAL_FUSION_TOPK_MOE path at ~2071) was the one that could store -1, and is fixed here.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+# ToshLLM credit: the index canaries, the two opt-in switches and the top-k non-finite/negative-id
+# hardening are a ToshLLM change for ticket 31; the surrounding Dynamic MoE code is upstream
+# llama.cpp.
+#diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 2807d9b7a..15b660878 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -1803,16 +1803,20 @@ static bool ggml_metal_dmoe_compact_upload(ggml_metal_t ctx, const struct xeon_d
+     }
+ 
+     if (plan->n_promo > 0) {
+         id<MTLCommandBuffer> cmd_buf = [ctx->queue commandBuffer];
+         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+         for (int i = 0; i < plan->n_promo; ++i) {
+             const int e = plan->promo_expert[i], sl = plan->promo_slot[i];
+             if (e < 0 || e >= plan->n_expert || sl < 0 || rows[e] == 0) continue;
++            if (plan->Q > 0 && sl >= plan->Q) {   // 0150: promo slot must be inside the arena range
++                xeon_dmoe_badidx("promo-a", plan->il, e, sl, plan->n_expert, plan->Q);
++                continue;
++            }
+             [encoder copyFromBuffer:bid_dst.metal sourceOffset:bid_dst.offs + (size_t) e*eb
+                            toBuffer:bid_arena.metal destinationOffset:bid_arena.offs + (size_t) sl*eb size:eb];
+         }
+         [encoder endEncoding];
+         ggml_metal_dmoe_submit(ctx, cmd_buf, plan->il);
+     }
+ 
+     // when the host runs rare experts, report when this layer's down bank is on the GPU: a read of
+@@ -1960,16 +1964,20 @@ static bool ggml_metal_dmoe_bank_upload(ggml_metal_t ctx, struct ggml_tensor * t
+                        toBuffer:bid_dst.metal destinationOffset:bid_dst.offs + off size:len];
+         host_bytes += len;
+         e = e1;
+     }
+     // promotions ride on the upload: the expert is already in VRAM, so it costs a device copy
+     for (int i = 0; i < plan.n_promo; ++i) {
+         const int e = plan.promo_expert[i], s = plan.promo_slot[i];
+         if (e < 0 || e >= plan.n_expert || s < 0) continue;
++        if (plan.Q > 0 && s >= plan.Q) {   // 0150: promo slot must be inside the arena range
++            xeon_dmoe_badidx("promo-b", plan.il, e, s, plan.n_expert, plan.Q);
++            continue;
++        }
+         [encoder copyFromBuffer:bid_dst.metal sourceOffset:bid_dst.offs + (size_t) e*eb
+                        toBuffer:bid_arena.metal destinationOffset:bid_arena.offs + (size_t) s*eb size:eb];
+     }
+     [encoder endEncoding];
+     if (rows) {
+         [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+             xeon_dmoe_note_time(2, (int64_t) ((cb.GPUEndTime - cb.GPUStartTime)*1e6));
+         }];
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 5231b8395..146a208bd 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -369,17 +369,17 @@ kernel void kernel_topk_moe_f32(
+     float output_weights[32];
+     FOR_UNROLL (int i = 0; i < 32; ++i) {
+         wt[i]            = -INFINITY;
+         output_weights[i] = 0.0f;
+     }
+ 
+     for (int i = lane; i < n_expert; i += 32) {
+         const float v = logits_row[i];
+-        wt[i / 32] = isnan(v) ? -FLT_MAX : v;
++        wt[i / 32] = isfinite(v) ? v : -FLT_MAX;   // 0150: a non-finite logit must not win top-k
+     }
+ 
+     // softmax over the expert logits
+     float max_val = -INFINITY;
+     FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+         max_val = max(max_val, wt[i]);
+     }
+     max_val = simd_max(max_val);
+@@ -418,22 +418,36 @@ kernel void kernel_topk_moe_f32(
+                 best_expert = expert;
+             }
+         }
+ 
+         if ((best_expert & 31) == lane) {
+             wt[best_expert / 32] = -INFINITY;
+         }
+ 
++        // 0150: never store an expert id < 0 (all -Inf/NaN row); fall back to the lowest valid
++        // index not yet chosen, or 0. A negative id would index the bank out of range downstream.
++        int out_expert = best_expert;
++        if (out_expert < 0) {
++            out_expert = 0;
++            for (int i = 0; i < n_expert; ++i) {
++                bool used = false;
++                for (int p = 0; p < top_k; ++p) {
++                    if (p < k && ids_row[p] == i) { used = true; break; }
++                }
++                if (!used) { out_expert = i; break; }
++            }
++        }
++
+         if ((k & 31) == lane) {
+             output_weights[k / 32] = best_val;
+         }
+ 
+         if ((best_expert & 31) == lane) {
+-            ids_row[k] = best_expert;
++            ids_row[k] = out_expert;
+             if (FC_topk_moe_with_norm) {
+                 wt_sum += best_val;
+             }
+         }
+     }
+ 
+     if (FC_topk_moe_with_norm) {
+         wt_sum = simd_sum(wt_sum);
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+index 5b0b0d74c..1197721b6 100644
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -103,16 +103,20 @@ static bool dmoe_has_bank(const llama_layer & L) {
+ struct miss {
+     int t;      // token
+     int j;      // router position
+     int e;      // expert id
+     // bounded host cache: the expert's cached gate, up and down, pinned for this job
+     const char * g = nullptr, * u = nullptr, * d = nullptr;
+ };
+ 
++// 0150: out-of-range index canary (ticket 31); defined below with the rest of the file-scope helpers
++static int g_n_expert = 0;
++static void badidx(const char * site, int il, int e, int s, int n_expert, int Q);
++
+ struct executor {
+     int n_threads = 1;
+     int n_embd    = 0;
+     int n_ff      = 0;
+ 
+     std::vector<host_bank> banks;   // by layer
+ 
+     // per-job scratch, sized once for the widest job
+@@ -527,17 +531,22 @@ struct executor {
+         const int32_t * slots = (const int32_t *) (stage + xeon_dmoe_off_slots(n_embd, n_used));
+ 
+         misses.clear();
+         bool tok_used[XEON_DMOE_MAX_TOKENS] = {};
+         for (int t = 0; t < jb.n_tokens; ++t) {
+             for (int j = 0; j < n_used; ++j) {
+                 const int k = t*n_used + j;
+                 if (slots[k] < 0) {
+-                    misses.push_back({ t, j, ids[k] });
++                    const int e = ids[k];
++                    if (e < 0 || e >= g_n_expert) {   // 0150: never use a bad id as a bank row
++                        badidx("job", il, e, slots[k], g_n_expert, 0);
++                        continue;
++                    }
++                    misses.push_back({ t, j, e });
+                     tok_used[t] = true;
+                 }
+             }
+         }
+         // a verify window often routes two tokens to one expert: read its rows once for both
+         if (jb.n_tokens > 1) {
+             std::stable_sort(misses.begin(), misses.end(), [](const miss & a, const miss & b) { return a.e < b.e; });
+         }
+@@ -899,16 +908,20 @@ struct policy {
+ 
+     float decayed(size_t key, uint32_t now) const {
+         const uint32_t dt = now - last_tick[key];
+         return score[key]*(dt < pow_decay.size() ? pow_decay[dt] : 0.0f);
+     }
+ 
+     static void observe_cb(void * ctx, int il, const int32_t * ids, const int32_t * sl, int n, bool multi, uint32_t tick) {
+         auto * p = (policy *) ctx;
++        if (il < 0 || il >= p->n_layer) {   // 0150: an observation must name a layer in range
++            for (int i = 0; i < n; ++i) badidx("observe", il, ids[i], sl[i], p->n_expert, p->Q);
++            return;
++        }
+         const uint32_t h = p->head[il].load(std::memory_order_relaxed);
+         const uint32_t t = p->tail[il].load(std::memory_order_acquire);
+         if (h - t + n > ring_size) {
+             p->dropped += n;
+             return;
+         }
+         auto & r = p->ring[il];
+         for (int i = 0; i < n; ++i) {
+@@ -1041,26 +1054,34 @@ struct policy {
+         // 1. observations since the last cycle
+         std::vector<std::pair<float, size_t>> cands;
+         for (int il = 0; il < n_layer; ++il) {
+             if (layers[il] == nullptr) continue;
+             const uint32_t h = head[il].load(std::memory_order_acquire);
+             uint32_t t = tail[il].load(std::memory_order_relaxed);
+             for (; t != h; ++t) {
+                 const obs & o = ring[il][t & (ring_size - 1)];
++                if (o.e < 0 || o.e >= n_expert) {   // 0150: o.e = -1 wraps key -> score[-1]/last_tick[-1]
++                    badidx("stage1", il, o.e, o.slot, n_expert, Q);
++                    continue;
++                }
+                 const size_t key = (size_t) il*n_expert + o.e;
+                 if (warm_prefill || !o.multi) {
+                     score[key] = decayed(key, o.tick) + 1.0f;
+                     last_tick[key] = o.tick;
+                 }
+                 if (o.slot >= 0) {
+                     // a hit must name the slot's occupant: slots are refilled only after every
+                     // graph that could read the old table has finished, long after its observation
+-                    slot & sl = slots[(size_t) il*Q + o.slot];
+-                    if (sl.e == o.e) sl.uses++; else stale_hits++;
++                    if (o.slot >= Q) {   // 0150: observed slot is [-1,Q); never index slots out of range
++                        badidx("stage1", il, o.e, o.slot, n_expert, Q);
++                    } else {
++                        slot & sl = slots[(size_t) il*Q + o.slot];
++                        if (sl.e == o.e) sl.uses++; else stale_hits++;
++                    }
+                 } else if (resident_slot[key] < 0 && !pending[key]) {
+                     cands.push_back({ 0.0f, key });
+                 }
+             }
+             tail[il].store(t, std::memory_order_release);
+         }
+ 
+         // routing of wide batches, once the graph that wrote it has completed
+@@ -1256,16 +1277,20 @@ struct policy {
+             if (now != budget_tick) {
+                 budget_tick = now;
+                 issued_tick = 0;
+             }
+             int retired = 0;
+             for (auto & [sc, key] : cands) {
+                 if (sc < admit_used || issued_tick >= budget) break;
+                 const int il = (int) (key / n_expert), e = (int) (key % n_expert);
++                if (il < 0 || il >= n_layer) {   // 0150: a decoded il must be in range or drop the candidate
++                    badidx("stage4", il, e, -1, n_expert, Q);
++                    continue;
++                }
+                 if (resident_slot[key] >= 0 || pending[key]) continue;
+                 bool no_free;
+                 {
+                     std::lock_guard<std::mutex> lock(vp_mutex);
+                     no_free = free_list[il].empty();
+                 }
+                 if (no_free) {
+                     if (retired >= budget) continue;
+@@ -1508,33 +1533,41 @@ static std::vector<ggml_backend_buffer_t> g_arena_bufs;
+ // Backward compatibility: pointer to first arena buffer (for single-GPU code paths)
+ static ggml_backend_buffer_t g_arena_buf = nullptr;
+ 
+ // bank data pointer -> (layer, tensor), for prefill uploads that read residents from the arena
+ struct bank_ref { int il; int which; const ggml_tensor * bank; };
+ static std::unordered_map<const void *, bank_ref> g_bank_refs;
+ static std::vector<const llama_xeon_dmoe_layer *> g_layer_by_il;
+ static std::vector<std::vector<int32_t>> g_fixed_slots;
+-static int g_n_expert = 0;
++
++// 0150: out-of-range index canary (ticket 31); the counter and printer live in xeon-moe/xeon-dmoe.cpp
++static void badidx(const char * site, int il, int e, int s, int n_expert, int Q) {
++    xeon_dmoe_badidx(site, il, e, s, n_expert, Q);
++}
++static void badidx_report_at_exit() {
++    xeon_dmoe_badidx_report();
++}
+ 
+ static bool dmoe_bank_plan(const void * host, size_t size, xeon_dmoe_bank_plan * plan) {
+     const auto it = g_bank_refs.find(host);
+     if (it == g_bank_refs.end() || ggml_nbytes(it->second.bank) != size) {
+         return false;
+     }
+     const bank_ref & r = it->second;
+     const llama_xeon_dmoe_layer * dl = r.il < (int) g_layer_by_il.size() ? g_layer_by_il[r.il] : nullptr;
+     if (dl == nullptr) {
+         return false;
+     }
+     plan->arena        = r.which == 0 ? dl->arena_gate : r.which == 1 ? dl->arena_up : dl->arena_down;
+     plan->n_expert     = g_n_expert;
+     plan->expert_bytes = r.bank->nb[2];
+     plan->il           = r.il;
+     plan->which        = r.which;
++    plan->Q            = g_policy != nullptr ? g_policy->Q : 0;   // 0150: promo slot upper bound
+     plan->promo_expert = nullptr;
+     plan->promo_slot   = nullptr;
+     plan->n_promo      = 0;
+     int n_rows = 0;
+     plan->rows = xeon_dmoe_chunk_rows(&n_rows);
+     if (n_rows != g_n_expert) {
+         plan->rows = nullptr;
+     }
+@@ -1615,16 +1648,17 @@ static bool dmoe_bank_plan(const void * host, size_t size, xeon_dmoe_bank_plan *
+         }
+     } else {
+         plan->slot_of = g_fixed_slots[r.il].data();
+     }
+     return true;
+ }
+ 
+ static void dmoe_report_at_exit() {
++    badidx_report_at_exit();   // 0150: XEON_DMOE_BADIDX total=<n> when any were counted
+     if (g_exec && getenv("XEON_DMOE_STATS")) {
+         g_exec->report();
+         if (g_policy) {
+             g_policy->report(xeon_dmoe_tick());
+         }
+     }
+ }
+ 
+diff --git a/xeon-moe/xeon-dmoe.cpp b/xeon-moe/xeon-dmoe.cpp
+index 466a7812f..e4cd4e304 100644
+--- a/xeon-moe/xeon-dmoe.cpp
++++ b/xeon-moe/xeon-dmoe.cpp
+@@ -546,16 +546,31 @@ bool xeon_dmoe_epoch_gen_safe(const uint64_t * gen) {
+     return true;
+ }
+ 
+ bool xeon_dmoe_wait_completed(uint64_t seen, int timeout_us) {
+     std::unique_lock<std::mutex> lock(g_done_mutex);
+     return g_done_cv.wait_for(lock, std::chrono::microseconds(timeout_us), [seen] { return g_completed.load() != seen; });
+ }
+ 
++// 0150: shared out-of-range index canary; see header
++std::atomic<uint64_t> g_badidx{0};
++void xeon_dmoe_badidx(const char * site, int il, int e, int s, int n_expert, int Q) {
++    static const bool abort_on = getenv("XEON_DMOE_BADIDX_ABORT") != nullptr;
++    const uint64_t k = g_badidx.fetch_add(1, std::memory_order_relaxed);
++    if (k < 50 || (k % 1000) == 0) {
++        fprintf(stderr, "XEON_DMOE_BADIDX %s il=%d e=%d slot=%d n_expert=%d Q=%d\n",
++                site, il, e, s, n_expert, Q);
++    }
++    if (abort_on) { fflush(stderr); abort(); }
++}
++void xeon_dmoe_badidx_report(void) {
++    const uint64_t n = g_badidx.load(std::memory_order_relaxed);
++    if (n != 0) fprintf(stderr, "XEON_DMOE_BADIDX total=%llu\n", (unsigned long long) n);
++}
+ void xeon_dmoe_set_bank_planner(xeon_dmoe_bank_plan_fn fn) { g_planner.store(fn); }
+ 
+ bool xeon_dmoe_bank_planner(const void * host, size_t size, xeon_dmoe_bank_plan * plan) {
+     const xeon_dmoe_bank_plan_fn fn = g_planner.load();
+     return fn != nullptr && fn(host, size, plan);
+ }
+ 
+ void   xeon_dmoe_set_obs_ring(void * host) { xeon_dmoe_set_obs_ring_dev(0, host); }
+diff --git a/xeon-moe/xeon-dmoe.h b/xeon-moe/xeon-dmoe.h
+index dccc4e1ab..e5488bccc 100644
+--- a/xeon-moe/xeon-dmoe.h
++++ b/xeon-moe/xeon-dmoe.h
+@@ -202,21 +202,28 @@ struct xeon_dmoe_bank_plan {
+     // experts to copy from the freshly filled upload into free arena slots, for decode
+     const int32_t * promo_expert;
+     const int32_t * promo_slot;
+     int             n_promo;
+     // rows per expert of the chunk being uploaded, or null to carry the whole bank
+     const int32_t * rows;
+     int             il;
+     int             which;          // 0 gate, 1 up, 2 down
++    int             Q;              // 0150: slots per layer for the promo bound check; 0 = unknown, no upper check
+ };
+ typedef bool (*xeon_dmoe_bank_plan_fn)(const void * host, size_t size, struct xeon_dmoe_bank_plan * plan);
+ void xeon_dmoe_set_bank_planner(xeon_dmoe_bank_plan_fn fn);
+ bool xeon_dmoe_bank_planner(const void * host, size_t size, struct xeon_dmoe_bank_plan * plan);
+ 
++// 0150: out-of-range index canary (ticket 31). An id outside its valid range is skipped (never
++// used as an index) and counted; first 50 lines print then every 1000th; XEON_DMOE_BADIDX_ABORT=1
++// aborts after the line; XEON_DMOE_BADIDX total=<n> prints at exit. <site> names the check site.
++void xeon_dmoe_badidx(const char * site, int il, int e, int s, int n_expert, int Q);
++void xeon_dmoe_badidx_report(void);
++
+ // Prefill routing: the GPU copies a layer's ids into a host-visible ring and the policy reads
+ // them once the graph has completed. Records are overwritten when the ring wraps.
+ #define XEON_DMOE_OBS_RING_BYTES (32u << 20)
+ #define XEON_DMOE_OBS_RECORDS    4096
+ struct xeon_dmoe_obs_record {
+     uint64_t seq;           // 0 while unused
+     uint64_t sync;          // completed count when it was encoded
+     uint64_t pos;           // bytes reserved before it, never wraps

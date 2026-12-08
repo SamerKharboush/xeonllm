@@ -1,0 +1,193 @@
+# 0151: Dynamic MoE non-finite probe and carried-promotion switch, opt-in
+#
+# What. Two opt-in diagnostics for ticket 31, both default off (no behaviour change).
+#   1. XEON_DMOE_NF=1: executor::job() scans the staged narrow-MoE input (act) before
+#      computing and the host-written out rows after, per token. First 16 jobs with any
+#      non-finite value print one line; one "XEON_DMOE_NF armed" line at the first job;
+#      "XEON_DMOE_NF total=<n>" at exit when any job had a non-finite act or out.
+#   2. XEON_DMOE_CARRY=0: no carried promotions. dmoe_bank_plan lends no free slots
+#      (same as XEON_DMOE_LEND=0) and the policy's stage 4 skips the "promotion carried
+#      by a prefill upload" branch and falls through to the normal promotion path.
+#      Prefill uploads for already-resident experts (compact path) are unchanged.
+#      One line at init: "xeon-dmoe: carried promotions off".
+#
+# Why. Ticket .scratch/xeonllm-0-2/issues/31-tensor-split-text-corruption-028.md (the
+# 35B Q6_K two-card Dynamic MoE launch gives router input = NaN at a random layer after
+# a deep prefill; candidates: the previous layer's narrow DMoE output, or carried state).
+#
+# Sites (src/llama-xeon-dmoe.cpp):
+#   executor::job (before run, after act/out are set): nf_probe(il, jb)
+#   policy stage 4: if (wide && vram_promote && policy::carry_on())
+#   dmoe_bank_plan: if (lend && carry && ...)
+#   policy init: "xeon-dmoe: carried promotions off"
+#   dmoe_report_at_exit: "XEON_DMOE_NF total=<n>"
+#
+# The NF scan reads stage + xeon_dmoe_off_act(n_embd, n_used) (offset 0) and
+# stage + xeon_dmoe_off_out(n_embd, n_used), n_tokens*n_embd floats each: the exact
+# narrow MoE input and output of that layer.
+#
+# Gate. Build + `zsh scripts/check-patch-series.sh d81235049384534c167caea52b85a694f6103d14`
+# clean; no GPU run in this patch.
+#
+# GPL. Same license as the surrounding llama.cpp sources; adds no new file.
+# SPDX-License-Identifier: MIT
+#
+# ToshLLM credit: the non-finite probe, the carried-promotion switch and the two opt-in
+# switches are a ToshLLM change for ticket 31; the surrounding Dynamic MoE code is
+# upstream llama.cpp.
+#
+diff --git a/src/llama-xeon-dmoe.cpp b/src/llama-xeon-dmoe.cpp
+--- a/src/llama-xeon-dmoe.cpp
++++ b/src/llama-xeon-dmoe.cpp
+@@ -492,6 +492,83 @@
+         }
+     }
+ 
++    // 0151: non-finite probe (ticket 31), XEON_DMOE_NF=1, XEON_DMOE_NF=2 magnitude, default off
++    inline static std::atomic<uint64_t> nf_total{0};
++    static bool nf_on() {
++        static const bool on = getenv("XEON_DMOE_NF") != nullptr;
++        return on;
++    }
++    static int nf_mode() {
++        static const int m = getenv("XEON_DMOE_NF") ? atoi(getenv("XEON_DMOE_NF")) : 0;
++        return m;
++    }
++    void nf_scan(const float * p, size_t n, uint64_t * mask, float * mx) {
++        uint64_t m = 0;
++        float v = 0;
++        for (size_t i = 0; i < n; ++i) {
++            const float x = p[i];
++            if (!std::isfinite(x)) m |= (uint64_t) 1 << (i/n_embd);
++            else { const float a = fabsf(x); if (a > v) v = a; }
++        }
++        *mask = m;
++        if (mx) *mx = v;
++    }
++    void nf2_probe(int il, const xeon_dmoe_job & jb) {
++        static std::atomic<uint64_t> n2{0};
++        const uint64_t k2 = n2.fetch_add(1, std::memory_order_relaxed);
++        static const float big = getenv("XEON_DMOE_NF_BIG") ? (float) atof(getenv("XEON_DMOE_NF_BIG")) : 1e4f;
++        const size_t nf = (size_t) jb.n_tokens*n_embd;
++        float a0[XEON_DMOE_MAX_TOKENS], o0[XEON_DMOE_MAX_TOKENS];
++        uint64_t am = 0, om = 0;
++        float amx = 0, omx = 0;
++        for (int t = 0; t < jb.n_tokens; ++t) {
++            uint64_t tm = 0;
++            float tmx = 0;
++            nf_scan(act + (size_t) t*n_embd, n_embd, &tm, &tmx);
++            am |= tm; if (tmx > amx) amx = tmx; a0[t] = tmx;
++            tm = 0; tmx = 0;
++            nf_scan(out + (size_t) t*n_embd, n_embd, &tm, &tmx);
++            om |= tm; if (tmx > omx) omx = tmx; o0[t] = tmx;
++        }
++        if (k2 >= 64) return;
++        // arm: first 2 narrow jobs of each tick that starts after the previous narrow tick
++        // (the first narrow graph after a prefill has a fresh, larger tick)
++        static std::atomic<uint64_t> last_narrow_tick{0};
++        static std::atomic<int> in_tick{0};
++        const uint64_t tick = jb.tick ? jb.tick : xeon_dmoe_tick();
++        const uint64_t ln = last_narrow_tick.load(std::memory_order_relaxed);
++        bool armed;
++        if (tick != ln) {
++            last_narrow_tick.store(tick, std::memory_order_relaxed);
++            in_tick.store(0, std::memory_order_relaxed);
++            armed = true;
++        } else {
++            armed = in_tick.fetch_add(1, std::memory_order_relaxed) < 1;
++        }
++        if (!armed && amx <= big && omx <= big) return;
++        fprintf(stderr, "XEON_DMOE_NF2 il=%d n_tokens=%d tick=%llu act_max=[", il, jb.n_tokens, (unsigned long long) tick);
++        for (int t = 0; t < jb.n_tokens; ++t) fprintf(stderr, "%s%.3g", t ? "," : "", a0[t]);
++        fprintf(stderr, "] out_max=[");
++        for (int t = 0; t < jb.n_tokens; ++t) fprintf(stderr, "%s%.3g", t ? "," : "", o0[t]);
++        fprintf(stderr, "] act_nf=0x%llx out_nf=0x%llx w_max=n/a w_nf=n/a\n",
++                (unsigned long long) am, (unsigned long long) om);
++    }
++    void nf_probe(int il, const xeon_dmoe_job & jb) {
++        if (!nf_on() || jb.n_tokens <= 0 || jb.n_tokens > XEON_DMOE_MAX_TOKENS) return;
++        const uint64_t k = nf_total.fetch_add(1, std::memory_order_relaxed);
++        if (k == 0) fprintf(stderr, "XEON_DMOE_NF armed\n");
++        const size_t nf = (size_t) jb.n_tokens*n_embd;
++        uint64_t am = 0, om = 0;
++        nf_scan(act, nf, &am, nullptr);
++        nf_scan(out, nf, &om, nullptr);
++        if (nf_mode() >= 2) nf2_probe(il, jb);
++        if (k >= 16 || (am == 0 && om == 0)) return;
++        fprintf(stderr, "XEON_DMOE_NF il=%d n_tokens=%d act_mask=0x%llx out_mask=0x%llx tick=%llu\n",
++                il, jb.n_tokens, (unsigned long long) am, (unsigned long long) om,
++                (unsigned long long) (jb.tick ? jb.tick : xeon_dmoe_tick()));
++    }
++    static uint64_t nf_count() { return nf_total.load(std::memory_order_relaxed); }
++
+     // one layer: find the non-resident experts, compute them, answer the GPU
+     bool job(int il, const xeon_dmoe_job & jb, int dev) {
+         // timeline: host span of this job (kind 20)
+@@ -597,6 +674,7 @@
+         if (tl_on) {
+             xeon_dmoe_timeline(20, il, tl_t0, xeon_dmoe_host_seconds());
+         }
++        nf_probe(il, jb);   // 0151
+         return true;
+     }
+ 
+@@ -874,6 +952,8 @@
+     // 0149: opt-in switches (ticket 31). Both default off: no behaviour change.
+     static bool epoch_on()    { static const bool on = getenv("XEON_DMOE_EPOCH") != nullptr;    return on; }
+     static bool race_log_on() { static const bool on = getenv("XEON_DMOE_RACE_LOG") != nullptr; return on; }
++    // 0151: XEON_DMOE_CARRY=0 disables carried promotions (ticket 31)
++    static bool carry_on()    { static const bool on = getenv("XEON_DMOE_CARRY") == nullptr || atoi(getenv("XEON_DMOE_CARRY")) != 0; return on; }
+     // one stderr line per unsafe act under XEON_DMOE_RACE_LOG: first 50, then every 1000th
+     void race(const char * what, int il, int s, const uint64_t * mark) {
+         static std::atomic<int> n{0};
+@@ -1316,7 +1396,8 @@
+                     continue;   // the candidate takes a slot once one frees
+                 }
+                 // during a wide batch the upload of the layer's bank carries the expert over
+-                if (wide && vram_promote) {
++                // 0151: XEON_DMOE_CARRY=0 falls through to the normal promotion path below
++                if (wide && vram_promote && policy::carry_on()) {
+                     std::lock_guard<std::mutex> lock(vp_mutex);
+                     if (vmask[il] != 0 || free_list[il].empty()) continue;   // half consumed, or lent meanwhile
+                     const int s = free_list[il].back();
+@@ -1577,11 +1658,13 @@
+         static std::vector<int32_t> pe, ps;
+         static std::vector<std::pair<int32_t, int32_t>> want;
+         static const bool lend = getenv("XEON_DMOE_LEND") == nullptr || atoi(getenv("XEON_DMOE_LEND")) != 0;
++        // 0151: XEON_DMOE_CARRY=0 lends no free slots either (ticket 31)
++        static const bool carry = getenv("XEON_DMOE_CARRY") == nullptr || atoi(getenv("XEON_DMOE_CARRY")) != 0;
+         policy & p = *g_policy;
+         std::lock_guard<std::mutex> lock(p.vp_mutex);
+         auto & lst = p.vplan[r.il];
+         auto & fl  = p.free_list[r.il];
+-        if (lend && !p.repeatable && rows && p.vmask[r.il] == 0 && !fl.empty()) {
++        if (lend && carry && !p.repeatable && rows && p.vmask[r.il] == 0 && !fl.empty()) {
+             // free slots take the chunk's busiest host experts: the upload brings them into VRAM anyway
+             // the chunk's last tokens first, since decode continues from them; then its busiest experts
+             const float * tail = xeon_dmoe_chunk_tail();
+@@ -1654,6 +1737,10 @@
+ 
+ static void dmoe_report_at_exit() {
+     badidx_report_at_exit();   // 0150: XEON_DMOE_BADIDX total=<n> when any were counted
++    if (executor::nf_on()) {   // 0151: XEON_DMOE_NF total=<n>
++        const uint64_t n = executor::nf_count();
++        if (n != 0) fprintf(stderr, "XEON_DMOE_NF total=%llu\n", (unsigned long long) n);
++    }
+     if (g_exec && getenv("XEON_DMOE_STATS")) {
+         g_exec->report();
+         if (g_policy) {
+@@ -2537,6 +2624,14 @@
+                 logged = true;
+                 fprintf(stderr, "xeon-dmoe: epoch mode=%s devices=%d\n",
+                         policy::epoch_on() ? "fix" : "detect", xeon_dmoe_epoch_devices());
++            }
++        }
++        // 0151: one line when XEON_DMOE_CARRY=0 (ticket 31)
++        {
++            static bool logged = false;
++            if (!logged && !policy::carry_on()) {
++                logged = true;
++                fprintf(stderr, "xeon-dmoe: carried promotions off\n");
+             }
+         }
+         pol->full.assign(n_layer, 7);
