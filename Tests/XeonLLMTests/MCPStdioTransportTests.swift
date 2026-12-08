@@ -13,8 +13,10 @@ final class MCPStdioTransportTests: XCTestCase {
     held=""; cancelled=0
     while IFS= read -r line; do
       case "$line" in *cancelled*) cancelled=$((cancelled+1)); continue;; esac
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-      [ -n "$id" ] || continue
+      # Parsed without a fork: a sed per line took about 85 ms on a 2013 Mac Pro, so 200
+      # requests outlived every deadline and the race this suite checks never happened.
+      case "$line" in *'"id":'[0-9]*) ;; *) continue;; esac
+      id=${line#*'"id":'}; id=${id%%[!0-9]*}
       case "$line" in
         *'"method":"ignore"'*) continue;;
         *'"method":"defer"'*) held=$id; continue;;
@@ -178,7 +180,8 @@ final class MCPStdioTransportTests: XCTestCase {
         let resolved = try XCTUnwrap(try codes?.get())
         XCTAssertEqual(resolved.count, 200)
         XCTAssertEqual(resolved.filter { $0 < 0 }, [], "a request got another's answer or failed for another reason")
-        XCTAssertTrue(resolved.contains(1) && resolved.contains(0), "answers and deadlines did not both occur")
+        XCTAssertTrue(resolved.contains(1) && resolved.contains(0),
+                      "answers and deadlines did not both occur: \(resolved.filter { $0 == 1 }.count) answered, \(resolved.filter { $0 == 0 }.count) timed out")
         let next = await bounded(10) {
             try await transport.send(Self.request("ping", 201), id: 201, timeout: .seconds(10))["answered"] as? Int
         }
