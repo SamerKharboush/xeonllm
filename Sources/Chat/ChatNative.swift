@@ -2423,13 +2423,14 @@ final class ChatStore: ObservableObject {
     nonisolated static func isGPUFailure(_ error: [String: Any]?) -> Bool {
         guard let error else { return false }
         return error["type"] as? String == "engine_gpu_error"
-            || (error["message"] as? String ?? "").range(of: #"(?i)^compute error|error state|kIOAccel|failed to process mtmd"#,
+            || (error["message"] as? String ?? "").range(of: #"(?i)^compute error|error state|kIOAccel|failed to process mtmd|non-finite logits"#,
                                                         options: .regularExpression) != nil
     }
 
     /// What the user is told after a GPU failure: whether the server restarts, or already did so too recently to again.
     nonisolated static func gpuFailureMessage(told: String?, outlook: GPURecovery.Outlook) -> String {
-        let failure = told ?? AppInfo.branded("The engine failed on the GPU while processing the request, so it did not finish.")
+        let failure = told.map { $0.contains("non-finite logits") ? AppInfo.branded(GPURecovery.invalidResultsMessage) : $0 }
+            ?? AppInfo.branded("The engine failed on the GPU while processing the request, so it did not finish.")
         let next = outlook == .restarting
             ? AppInfo.branded("The server restarts by itself; send the message again once it is ready.")
             : AppInfo.branded("The server already restarted by itself after a GPU failure less than 10 minutes ago, so it does not this time: restart it from the server panel and send the message again.")

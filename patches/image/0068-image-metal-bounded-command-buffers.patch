@@ -1,0 +1,301 @@
+# image/0068: a graph on a discrete card is cut into command buffers of at most 8 nodes, plus per-graph GPU-time stats
+#
+# SPDX-License-Identifier: MIT
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# The image engine's port of whisper/0029 (ticket .scratch/xeonllm-0-2/issues/38). The set_n_cb hunk is
+# adapted to image/0003's GGML_METAL_NCB; the n_cb the app sets is the minimum, and the node cap adds
+# buffers on top of it.
+# - GGML_METAL_MAX_COMMAND_BUFFERS 8 -> 4096, and the queues have room for 8192 outstanding buffers. An SD 1.5
+#   UNet step at 512x512 is 2574 nodes and about 2030 ms of GPU time: at 128 buffers the largest still read
+#   104.8 ms (2026-12-08). A split Z-Image DiT step is 8210 nodes: at 512 buffers each held 16 nodes and the
+#   largest read 185 ms (2026-12-09), so the limit is 4096 and the node cap holds.
+# - On a discrete card, each graph uses enough buffers for at most XEON_MTL_MAX_NODES_PER_CB nodes per
+#   buffer (default 8; 0 = off).
+# - Synchronize checks every slot.
+# - Buffers from index 2 up commit as they are encoded when no capture runs.
+# - XEON_MTL_CB_STATS=1 prints the largest and summed buffer GPU time per graph.
+#
+# Why: a diffusion step graph takes seconds on a D700, and in at most 9 buffers each buffer can run long
+# enough to hang the GPU past the watchdog.
+#
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -9,17 +9,20 @@
+ 
+ #import <Foundation/Foundation.h>
+ 
+ #import <Metal/Metal.h>
+ 
++#include <stdatomic.h>
++
+ #undef MIN
+ #undef MAX
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+ #define MAX(a, b) ((a) > (b) ? (a) : (b))
+ 
+ // max number of MTLCommandBuffer used to submit a graph for processing
+-#define GGML_METAL_MAX_COMMAND_BUFFERS 8
++// XeonLLM image/0068: up to 512 (an SD 1.5 UNet step is 2574 nodes and ~2 s on a D700), so a graph on a discrete card can be cut into short buffers
++#define GGML_METAL_MAX_COMMAND_BUFFERS 4096
+ #define GGML_METAL_MAX_PREFETCH_STAGES 8
+ 
+ struct ggml_metal_command_buffer {
+     id<MTLCommandBuffer> obj;
+ };
+@@ -80,10 +83,12 @@
+ 
+     id<MTLCaptureScope> capture_scope;
+ 
+     // command buffer state
+     int n_cb;           // number of extra threads used to submit the command buffers
++    int n_cb_set;       // n_cb as set by ggml_metal_set_n_cb; n_cb grows for one graph past max_nodes_cb
++    int max_nodes_cb;   // XEON_MTL_MAX_NODES_PER_CB: nodes per command buffer on a discrete card, 0 = off
+     int n_nodes_0;      // number of nodes submitted by the main thread
+     int n_nodes_1;      // remaining number of nodes submitted by the n_cb threads
+     int n_nodes_per_cb;
+ 
+     struct ggml_cgraph * gf;
+@@ -106,10 +111,60 @@
+ 
+     // error state - set when a command buffer fails during synchronize
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
+ };
++
++// XEON_MTL_CB_STATS=1: one line per graph with its largest and summed command-buffer GPU time, in
++// the same format as the llama engine's (metal/0081)
++struct xeon_cb_graph {
++    _Atomic int      n_left;
++    _Atomic uint64_t max_ns;
++    _Atomic uint64_t sum_ns;
++    int  n_nodes;
++    int  n_bufs;
++    char name[64];
++};
++
++static bool xeon_cb_stats_on(void) {
++    static int st = -1;
++    if (st < 0) {
++        const char * e = getenv("XEON_MTL_CB_STATS");
++        st = (e != NULL && strcmp(e, "0") != 0) ? 1 : 0;
++    }
++    return st == 1;
++}
++
++static void xeon_cb_release(struct xeon_cb_graph * g) {
++    if (atomic_fetch_sub_explicit(&g->n_left, 1, memory_order_acq_rel) != 1) {
++        return;
++    }
++    fprintf(stderr, "ggml_metal: %s cb stats: n_tokens=0 n_nodes=%d n_cb=%d max=%.1f ms sum=%.1f ms\n",
++            g->name, g->n_nodes, g->n_bufs,
++            atomic_load_explicit(&g->max_ns, memory_order_relaxed)/1e6, atomic_load_explicit(&g->sum_ns, memory_order_relaxed)/1e6);
++    free(g);
++}
++
++static void xeon_cb_attach(id<MTLCommandBuffer> cb, struct xeon_cb_graph * g) {
++    if (g == NULL) {
++        return;
++    }
++    atomic_fetch_add_explicit(&g->n_left, 1, memory_order_relaxed);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
++        const double t0 = [b GPUStartTime];
++        const double t1 = [b GPUEndTime];
++        if (t1 > t0) {
++            const uint64_t d = (uint64_t)((t1 - t0)*1e9);
++            atomic_fetch_add_explicit(&g->sum_ns, d, memory_order_relaxed);
++            uint64_t m = atomic_load_explicit(&g->max_ns, memory_order_relaxed);
++            while (d > m) {
++                if (atomic_compare_exchange_weak(&g->max_ns, &m, d)) break;
++            }
++        }
++        xeon_cb_release(g);
++    }];
++}
+ 
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev, bool prefetch) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+ 
+ #if TARGET_OS_OSX && !GGML_METAL_NDEBUG
+@@ -210,13 +265,21 @@
+         }
+     }
+ 
+     res->has_error = false;
+ 
++    // image/0068: a discrete card (no unified memory) cuts every graph into buffers of at most
++    // XEON_MTL_MAX_NODES_PER_CB nodes (default 8, 0 = off): one long buffer on a D700 hangs the
++    // GPU past the watchdog and the Mac panics
++    {
++        const char * v = getenv("XEON_MTL_MAX_NODES_PER_CB");
++        res->max_nodes_cb = props_dev->has_unified_memory ? 0 : (v ? MAX(0, atoi(v)) : 8);
++    }
++
+     res->gf = nil;
+     res->encode_async = nil;
+-    for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
++    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         res->cmd_bufs[i].obj = nil;
+     }
+ 
+     res->cmd_bufs_ext = [[NSMutableArray alloc] init];
+ 
+@@ -249,11 +312,11 @@
+         [ctx->xlinks[i].ev_ready release];
+         [ctx->xlinks[i].ev_done release];
+         free(ctx->xlinks[i].host);
+     }
+ 
+-    for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
++    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         if (ctx->cmd_bufs[i].obj) {
+             [ctx->cmd_bufs[i].obj release];
+         }
+     }
+ 
+@@ -308,13 +371,12 @@
+     // in-flight staged uploads count as pending backend operations
+     ggml_metal_device_upload_drain(ctx->dev);
+ 
+     // check status of all command buffers
+     {
+-        const int n_cb = ctx->n_cb;
+-
+-        for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
++        // every slot: a bounded graph fills slots a shorter graph leaves alone (image/0068)
++        for (int cb_idx = 0; cb_idx <= GGML_METAL_MAX_COMMAND_BUFFERS; ++cb_idx) {
+             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+             if (!cmd_buf) {
+                 continue;
+             }
+ 
+@@ -911,14 +973,31 @@
+         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+         return GGML_STATUS_FAILED;
+     }
+ 
+     // number of nodes encoded by the main thread (empirically determined)
+-    const int n_main = MAX(64, 0.1*gf->n_nodes);
++    int n_main = MAX(64, 0.1*gf->n_nodes);
+ 
+     // number of threads in addition to the main thread
+-    const int n_cb = ctx->n_cb;
++    int n_cb = ctx->n_cb_set > 0 ? ctx->n_cb_set : ctx->n_cb;
++
++    // image/0068: no buffer holds more than max_nodes_cb nodes on a discrete card
++    if (ctx->max_nodes_cb > 0) {
++        n_main = MIN(n_main, ctx->max_nodes_cb);
++        const int rest = MAX(0, gf->n_nodes - MIN(n_main, gf->n_nodes));
++        n_cb = MAX(n_cb, MIN(GGML_METAL_MAX_COMMAND_BUFFERS, (rest + ctx->max_nodes_cb - 1)/ctx->max_nodes_cb));
++    }
++    ctx->n_cb = n_cb;
++
++    struct xeon_cb_graph * cbg = NULL;
++    if (xeon_cb_stats_on()) {
++        cbg = calloc(1, sizeof(*cbg));
++        atomic_store(&cbg->n_left, 1);
++        cbg->n_nodes = gf->n_nodes;
++        cbg->n_bufs  = n_cb + 1;
++        snprintf(cbg->name, sizeof(cbg->name), "%s", ctx->name);
++    }
+ 
+     // keep the memory wired
+     ggml_metal_device_rsets_keep_alive(ctx->dev);
+ 
+     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
+@@ -985,10 +1064,11 @@
+ 
+             if (ctx->cmd_bufs[n_cb].obj) {
+                 [ctx->cmd_bufs[n_cb].obj release];
+             }
+             ctx->cmd_bufs[n_cb].obj = cmd_buf;
++            xeon_cb_attach(cmd_buf, cbg);
+ 
+             [cmd_buf enqueue];
+ 
+             ctx->encode_async(n_cb);
+         }
+@@ -1004,10 +1084,11 @@
+ 
+             if (ctx->cmd_bufs[cb_idx].obj) {
+                 [ctx->cmd_bufs[cb_idx].obj release];
+             }
+             ctx->cmd_bufs[cb_idx].obj = cmd_buf;
++            xeon_cb_attach(cmd_buf, cbg);
+ 
+             // always enqueue the first two command buffers
+             // enqueue all of the command buffers if we don't need to abort
+             if (cb_idx < 2 || ctx->abort_callback == NULL) {
+                 [cmd_buf enqueue];
+@@ -1018,10 +1099,14 @@
+             }
+         }
+ 
+         dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+ 
++        if (cbg != NULL) {
++            xeon_cb_release(cbg); // the graph's own reference; the line prints when the last buffer completes
++        }
++
+         // for debugging: block until graph is computed
+         //[ctx->cmd_buf_last waitUntilCompleted];
+ 
+         // enter here only when capturing in order to wait for all computation to finish
+         // otherwise, we leave the graph to compute asynchronously
+@@ -1135,10 +1220,11 @@
+     const char * ncb_env = getenv("GGML_METAL_NCB");
+     if (ncb_env) {
+         const int v = atoi(ncb_env);
+         if (v > 0) { n_cb = v; }
+     }
++    ctx->n_cb_set = MIN(n_cb, GGML_METAL_MAX_COMMAND_BUFFERS);
+     if (ctx->n_cb != n_cb) {
+         ctx->n_cb = MIN(n_cb, GGML_METAL_MAX_COMMAND_BUFFERS);
+ 
+         if (ctx->n_cb > 2) {
+             GGML_LOG_WARN("%s: n_cb = %d, using n_cb > 2 is not recommended and can degrade the performance in some cases\n", __func__, n_cb);
+@@ -1189,11 +1275,13 @@
+             idx += res - 1;
+         }
+ 
+         ggml_metal_op_free(ctx_op);
+ 
+-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
++        // image/0068: past index 1 the later buffers are committed in order by the capture path only;
++        // with no capture running, commit here, or a bounded graph with an abort callback never finishes
++        if (cb_idx < 2 || ctx->abort_callback == NULL || !ctx->capture_started) {
+             [cmd_buf commit];
+         }
+     });
+ }
+ 
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -840,11 +840,13 @@
+         } else {
+             dev->mtl_device = ggml_metal_device_default_discrete();
+         }
+ 
+         if (dev->mtl_device) {
+-            dev->mtl_queue = [dev->mtl_device newCommandQueue];
++            // image/0068: a bounded graph holds up to 513 buffers, and the previous graph's may still be in
++            // flight; the default queue (64) blocks the encoder forever
++            dev->mtl_queue = [dev->mtl_device newCommandQueueWithMaxCommandBufferCount:8192];
+             if (dev->mtl_queue == nil) {
+                 GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+             }
+ 
+             dev->stage_lock = [[NSRecursiveLock alloc] init];
+@@ -1212,11 +1214,11 @@
+ // prefetch contexts get their own queue so their blits can overlap the
+ // primary context's compute; falls back to the shared queue on failure
+ void * ggml_metal_device_acquire_queue(ggml_metal_device_t dev, bool * owned) {
+     *owned = false;
+ 
+-    id<MTLCommandQueue> queue = [dev->mtl_device newCommandQueue];
++    id<MTLCommandQueue> queue = [dev->mtl_device newCommandQueueWithMaxCommandBufferCount:8192]; // image/0068
+     if (queue == nil) {
+         return dev->mtl_queue;
+     }
+ 
+     GGML_LOG_INFO("%s: created a secondary command queue for a prefetch context\n", __func__);

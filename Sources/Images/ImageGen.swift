@@ -765,6 +765,16 @@ final class ImageGenerator: ObservableObject {
                   referenceImagePaths: [String] = [],
                   fastMode: ImageFastMode = .off) {
         guard !isBusy else { return }
+        // ticket 38: only measured configurations run on a card without unified memory
+        guard ImageGPUGuard.allowsImage(modelName: model.name, width: width, height: height,
+                                        gpuIndex: gpuIndex, auxGPUIndex: auxGPUIndex) else {
+            state = .failed(ImageGPUGuard.code)
+            onFinish?()
+            return
+        }
+        // v0.3 ticket 27: Z-Image's encoder and VAE leave a display card for a headless one
+        let (gpuIndex, auxGPUIndex) = ImageGPUGuard.placement(modelName: model.name, gpuIndex: gpuIndex,
+                                                              auxGPUIndex: auxGPUIndex)
         let steps = model.steps(steps)
         // A reference that went missing would shift every <imageN> after it, so the run
         // stops instead of editing against the wrong picture.
@@ -880,6 +890,8 @@ final class ImageGenerator: ObservableObject {
         // Apple Silicon keeps it on. Mirrors the LLM engine defaults.
         // Split each step into enough command buffers to clear the GPU watchdog.
         env["GGML_METAL_NCB"] = String(ImageGenLimits.nCB(width: width, height: height))
+        ImageGPUGuard.applySplits(to: &env, gpuIndices: split ? [gpuIndex, auxGPUIndex] : [gpuIndex],
+                                  modelName: model.name)
         // Pin the chosen GPU (slot maps to MTLCopyAllDevices order, as in the picker).
         // Index 0 must also be exported: without it Metal falls back to the system
         // default, which on multi-GPU Macs may be a different card than picked.
@@ -1472,6 +1484,11 @@ final class ImageUpscaler: ObservableObject {
     func upscale(sources: [URL], flavor: Flavor, customPath: String = "", scale: Scale = .x4,
                  models: ModelStore, gpuIndex: Int) {
         guard !isBusy, !sources.isEmpty else { return }
+        // ticket 38: the ESRGAN upscaler is not measured on a card without unified memory
+        guard ImageGPUGuard.allowsUpscale(gpuIndex: gpuIndex) else {
+            state = .failed(ImageGPUGuard.message)
+            return
+        }
         pending = sources
         queued = []
         self.customPath = customPath
@@ -1525,6 +1542,7 @@ final class ImageUpscaler: ObservableObject {
                     "-o", out.path]
 
         var env = ProcessInfo.processInfo.environment
+        ImageGPUGuard.applySplits(to: &env, gpuIndices: [gpuIndex])
         let devices = MTLCopyAllDevices()
         if gpuIndex >= 0 && devices.count > 1 {
             env["GGML_METAL_DEVICE_INDEX"] = String(gpuIndex)

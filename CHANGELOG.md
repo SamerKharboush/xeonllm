@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.2.12] - 2026-12-16
+
+A safety release for voice and images (tickets 37, 38 and 39), and a correctness fix for Gemma 4 models on the two-card tensor split (ticket 40). The llama.cpp series is 167 patches on the pin `d81235049`; `core/0156` and `mgpu/0157` are new. The whisper and stable-diffusion engines put most of a graph's GPU work in one Metal command buffer. On a FirePro D700, one SD 1.5 step is about 2030 ms of GPU time (measured) and went into two buffers, about nine tenths of it in one; a buffer that runs that long can hang the card and restart the Mac.
+
+### Fixed
+
+- **Voice: transcription GPU work is cut into short command buffers** (ticket 37, `whisper/0029`). Before, nine tenths of each graph went in one buffer; the large models' encode was not measured in that layout, and tiny's largest buffer was 52.7 ms. Now, largest buffer on jfk.wav, card 1: tiny 13.9 ms, large-v3-turbo 55.7-55.9 ms. Transcripts are byte-identical.
+- **Images: GPU work is cut into short command buffers, and single heavy kernels are split** (tickets 38 and 39, `image/0068`, `image/0069`). A graph is cut into buffers of at most 4 nodes (up to 4096 buffers). One attention, convolution or linear layer that ran about 95 ms alone is computed as slices joined back together; each output row is computed the same way, so images are byte-identical. Largest buffer, card 1, the app's arguments, seed 42:
+  - SD 1.5 Q8_0, 512x512, 4 steps: 47.4 ms (99.9 ms before), md5 unchanged, sampling 17.66 s (17.39 s before).
+  - Z-Image Turbo Q4_0, 512x512, 8 steps: 52.4 ms, the same md5 under four different slicings.
+- **Images: Z-Image no longer crashes on a D700** (`image/0070`). The driver refuses the fast head-128 attention kernel; sd-cli exited with signal 11 (measured on the 0.2.12 candidate build before this fix). It now logs the refusal once and runs the tile kernel.
+- **Gemma 4 models on the two-card tensor split no longer insert stray `<unusedNNNN>` tokens or fail with "non-finite logits"** (ticket 40, `mgpu/0157`). Seen on Nemotron-3.5-Bolt-E4B (a Gemma 4 model). Its output head is mirrored, so both cards compute every logit, and the engine read card 0's copy. On the display card (MTL0), a few fixed rows of that copy came back wrong (finite garbage or NaN) in some launches, while the headless card's copy was exact at every such event and card 0's own copy of the weights read back intact. Mirrored results are now read from a headless card when there is one; one log line per launch names the card, and `XEON_META_MIRROR_READ=<index>` forces one. Test engine, the app's launch, 9 cells per launch: as fixed, 0 of 8 launches bad (72/72 cells identical to 0.2.11, 0 guard trips); forced back to card 0, 3 of 8 bad. Why the display card's mat-vec reads bad data for those rows is not known yet.
+- **Z-Image on the display card of a two-card Mac runs its text encoder and VAE on the other card** (v0.3 ticket 27). With everything on a FirePro D700's display card the image came out white in the release gate, and after a reboot it still differed from the reference in 52% of its bytes (mean 1.1, max 161). Diffusion on the display card with the encoder and VAE on the headless card, and the reverse, were byte-identical to the card 1 reference. The app now makes that split by itself when you have not picked an encoder card.
+- **The engine restarts by itself when the GPU returns invalid numbers** (v0.3 ticket 27). On the display card, the wrong rows stay wrong for the whole launch: in the release gate, flint on the layer split failed with "non-finite logits" at a 5400-token prompt and then on every later request, even 144-token ones after the cache was cleared. The engine's NaN guard line now triggers the same automatic restart as a GPU timeout (at most once every ten minutes per server), and the chat says to send the message again.
+- **Reading a partial-sum tensor of a tensor split no longer aborts** (`core/0156`): only host-side checks such as `XEON_GUARD_TRACE` read one; the trace also skips non-contiguous views (`server/0147`).
+
+### Changed
+
+- **On a card without unified memory, Images runs SD 1.5 and Z-Image Turbo at 512x512 or smaller.** Every other image model, custom models, larger sizes, Video and the upscaler are greyed out with "not available on this GPU yet" until they are measured under the limit. Apple Silicon is unaffected.
+
+### Known issues
+
+- **Correction to 0.2.11:** its notes said `XEON_SCHED_SYNC_SPLITS=1` "does not change" the reworded text. That run never showed the switch was live (its log line is hidden at the default verbosity), so it was not evidence either way. With the line visible, syncing after every split did not cure ticket 40.
+- **On a two-card FirePro D700, some launches still produce NaN or a stray token on the display card** (v0.3 ticket 27). On 2026-12-16, under the same launch flags, the 35B on the tensor split had a bad launch 1 time in 3 with this release's engine and 1 time in 3 with 0.2.11's. So this is not new in 0.2.12; this machine's display card has started doing it since 0.2.11's clean gate run. A bad launch stays bad until the engine restarts, which 0.2.12 now does by itself; the next launch was clean every time.
+- Images at 1024x1024, the other image models, Video and the upscaler wait for kernel work (v0.3 ticket 26).
+- The rest is as 0.2.11.
+
 ## [0.2.11] - 2026-12-08
 
 This release fixes the two-card 35B text corruption (ticket 31), keeps the 35B's prefill command buffers under 100 ms (ticket 36), and makes the app recover from its own engine left on the port (ticket 34). With it, no 0.2 ticket is open. The llama.cpp series is 165 patches on the pin `d81235049`; 0147-0155 are new.

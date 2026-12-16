@@ -456,6 +456,16 @@ build_image_engine() {
     # Large matrix products walk their tiles in bands of src1 that stay in the cache;
     # XEON_MM_BAND_MB=0 restores the plain order.
     git apply --include='ggml/src/ggml-metal/*' -p1 "$ROOT/patches/image/0067-image-metal-mm-band.patch"
+    # A graph on a discrete card runs in buffers of at most 8 nodes (up to 4096 buffers) instead of
+    # at most 9 seconds-long ones; XEON_MTL_MAX_NODES_PER_CB=0 restores the old split.
+    git apply --include='ggml/src/ggml-metal/*' -p1 "$ROOT/patches/image/0068-image-metal-bounded-command-buffers.patch"
+    # The largest buffer's ops show in XEON_MTL_CB_STATS; XEON_SD_FA_QCHUNK / FA_MAX_GMAC, CONV_MAX_GMAC and
+    # LINEAR_MAX_GMAC split a single heavy attention, convolution or linear layer into several nodes
+    # (ticket 39; off when unset).
+    git apply -p1 "$ROOT/patches/image/0069-image-split-heavy-kernels-and-op-stats.patch"
+    # A flash-attention kernel the driver refuses (head 128 on a D700) falls back to the tile kernel
+    # instead of crashing sd-cli (ticket 39).
+    git apply --include='ggml/src/ggml-metal/*' -p1 "$ROOT/patches/image/0070-image-metal-fa-refused-kernel-fallback.patch"
     echo "applied ggml-metal hunks of 0001 + 0003 + core fallback 0004 + ext wave64 0008 to stable-diffusion.cpp"
 
     # This ggml is on a different commit, so an ambiguous hunk can land on the wrong

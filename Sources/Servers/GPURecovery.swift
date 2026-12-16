@@ -16,7 +16,18 @@ final class GPURecovery: @unchecked Sendable {
 
     static func reports(_ line: Substring) -> Bool {
         line.contains("kIOAccelCommandBufferCallbackErrorTimeout") || line.contains("backend is in error state")
+            || reportsInvalidResults(line)
     }
+
+    /// The engine's guard found NaN or infinite logits and cleared the cache. On a FirePro D700 the display
+    /// card can compute a few rows wrong for the whole life of a launch (v0.3 ticket 27), so every later
+    /// request fails the same way until the engine is relaunched (0.2.12 gate R3, flint on the layer split).
+    static func reportsInvalidResults(_ line: Substring) -> Bool {
+        line.contains("XEON_GUARD non-finite logits")
+    }
+
+    /// What the chat says in place of the engine's own "non-finite logits" error.
+    static let invalidResultsMessage = "The GPU returned invalid numbers for this answer, so it was stopped."
 
     /// Whether a failure seen now on this port gets a restart; a granted one is recorded.
     func admit(port: Int, at now: Date = Date()) -> Bool {

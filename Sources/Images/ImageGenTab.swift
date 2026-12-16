@@ -223,7 +223,8 @@ struct ImageControls: View {
                 }
                 .glassButton(prominent: true)
                 .controlSize(.large)
-                .disabled(upscaler.queued.isEmpty || flavor.component(customPath: upscalerCustom) == nil)
+                .disabled(upscaler.queued.isEmpty || flavor.component(customPath: upscalerCustom) == nil
+                          || !ImageGPUGuard.allowsUpscale(gpuIndex: -1))
                 .help(AppInfo.branded("Upscales every selected image in order."))
             }
             if case .failed(let reason) = upscaler.state, !reason.isEmpty {
@@ -374,6 +375,8 @@ struct ImageControls: View {
             && model.auxHolds(aux.map { ImageControls.vram(of: $0) })
             && ImageGenLimits.fits(width: w, height: h, vramGB: v,
                                    residentGB: model.residentGB, attnVRAMSq: model.attnVRAMSq)
+            && ImageGPUGuard.allowsImage(modelName: model.name, width: w, height: h,
+                                         gpuIndex: c.gpuIndex, auxGPUIndex: aux ?? -1)
     }
 
     /// VRAM of a specific GPU slot, for per-instance fit checks.
@@ -411,6 +414,15 @@ struct ImageControls: View {
             .glassButton(prominent: true).controlSize(.large)
             .disabled(!pool.configs.contains { runnable($0) })
             .help(AppInfo.branded("Generates one image per ready instance (model installed and prompt written)."))
+            if !pool.configs.contains(where: { runnable($0) }),
+               pool.configs.contains(where: { c in
+                   let (w, h) = c.dimensions
+                   return !ImageGPUGuard.allowsImage(modelName: c.resolvedModel(for: hardware).name, width: w, height: h,
+                                                     gpuIndex: c.gpuIndex, auxGPUIndex: c.auxGPU(gpuCount: hardware.gpus.count) ?? -1)
+               }) {
+                Label(AppInfo.branded(ImageGPUGuard.message), systemImage: "exclamationmark.shield")
+                    .font(.caption).foregroundStyle(.orange)
+            }
         }
     }
 }
@@ -946,7 +958,9 @@ struct ImageInstanceForm: View {
             Picker("", selection: $cfg.modelID) {
                 ForEach(ImageGenCatalog.models) { m in
                     let fits = m.fitsVRAMClass(targetVRAM)
-                    Text(fits ? m.name : "\(m.name) · \(Int(m.minVRAMGB)) GB+").tag(m.id)
+                    let measured = ImageGPUGuard.isMeasuredModel(m.name) || !ImageGPUGuard.isDiscrete(gpuIndex: cfg.gpuIndex)
+                    Text(!measured ? "\(m.name) · not available on this GPU yet"
+                         : fits ? m.name : "\(m.name) · \(Int(m.minVRAMGB)) GB+").tag(m.id)
                 }
                 Divider()
                 Text(AppInfo.branded("Custom…")).tag(ImageGenCatalog.customID)
@@ -1432,6 +1446,8 @@ private func imageFailureText(_ raw: String, _ loc: Localizer) -> String {
         return AppInfo.branded("The GPU timed out: the image is too large. Lower the base size.")
     case "MISSING_REF":
         return AppInfo.branded("A reference image is missing (moved or deleted). Remove it or pick it again.")
+    case ImageGPUGuard.code:
+        return AppInfo.branded(ImageGPUGuard.message)
     default:
         return AppInfo.branded("Generation failed (\(raw)).")
     }

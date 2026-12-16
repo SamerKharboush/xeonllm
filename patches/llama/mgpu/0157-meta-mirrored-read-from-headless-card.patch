@@ -1,0 +1,142 @@
+# 0157: a tensor-split buffer reads mirrored tensors back from a headless card (ticket 40)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# Ticket .scratch/xeonllm-0-2/issues/40. On a tensor split every mirrored tensor is computed on both
+# cards, and the meta backend read the result back from device 0. Gemma 4's head is the tied
+# token_embd (TENSOR_DUPLICATED), which the split config leaves MIRRORED. On a Mac Pro 6,1 the display
+# card's (MTL0) copy of the logits came back wrong in a few fixed rows per launch (finite garbage or the
+# canonical NaN), so answers got stray <unusedNNNN> tokens and the guard failed requests; the headless
+# card's copy was exact at every such event, and the card's weights read back intact.
+#
+# Mirrored reads (buffer get_tensor and backend get_tensor_async) now take the first device whose
+# backend reports itself headless (Metal: MTLDevice.isHeadless, through the proc address
+# "ggml_backend_dev_is_headless"), else device 0 as before. XEON_META_MIRROR_READ=<i> forces a device.
+# One "xeon-meta: mirrored tensors are read back from device ..." line per process shows which.
+# The display card's wrong reads are not explained by this patch; it stops them reaching the output.
+#
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1789,8 +1789,52 @@
+         } break;
+         default: {
+             GGML_ABORT("fatal error");
++        }
++    }
++}
++
++// 0157 (ticket 40): a mirrored tensor is read back from a headless device when there is one.
++// On a Mac Pro 6,1 tensor split, the display card's (MTL0) copy of the mirrored Gemma 4 head came
++// back wrong in a few fixed rows per launch (finite garbage or NaN) while the headless card's copy
++// was exact. XEON_META_MIRROR_READ=<i> picks the device index; unset, the first device whose backend
++// reports itself headless, else device 0 (the upstream choice).
++static bool ggml_backend_meta_dev_is_headless(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    if (reg == nullptr) {
++        return false;
++    }
++    typedef bool (*is_headless_t)(ggml_backend_dev_t);
++    is_headless_t fn = (is_headless_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_is_headless");
++    return fn != nullptr && fn(dev);
++}
++
++template <typename DevAt>
++static size_t ggml_backend_meta_mirror_read_index(size_t n, DevAt dev_at) {
++    static const int forced = getenv("XEON_META_MIRROR_READ") ? atoi(getenv("XEON_META_MIRROR_READ")) : -1;
++    size_t j_rd = 0;
++    if (forced >= 0 && (size_t) forced < n) {
++        j_rd = (size_t) forced;
++    } else {
++        for (size_t j = 0; j < n; j++) {
++            if (ggml_backend_meta_dev_is_headless(dev_at(j))) {
++                j_rd = j;
++                break;
++            }
+         }
+     }
++    static bool logged = false;
++    if (!logged && n > 1) {
++        logged = true;
++        ggml_backend_dev_t d = dev_at(j_rd);
++        GGML_LOG_WARN("xeon-meta: mirrored tensors are read back from device %zu (%s)%s\n", j_rd,
++            d ? ggml_backend_dev_name(d) : "?",
++            forced >= 0 && (size_t) forced < n ? ", forced by XEON_META_MIRROR_READ" :
++            ggml_backend_meta_dev_is_headless(d) ? ", headless" : ", no headless device");
++    }
++    return j_rd;
+ }
+ 
+ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+@@ -1883,8 +1927,11 @@
+             GGML_ASSERT(offset_j == chunk_size_full);
+         } break;
+         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+-            // TODO other simple backend may be better
+-            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
++            // 0157: read from a headless device when there is one (ticket 40)
++            const size_t j_rd = ggml_backend_meta_mirror_read_index(n_bufs, [&](size_t j) {
++                return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ggml_backend_meta_buffer_simple_buffer(buffer, j)));
++            });
++            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j_rd);
+             ggml_backend_tensor_get(simple_tensor, data, offset, size);
+         } break;
+         case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+@@ -2378,9 +2425,12 @@
+             GGML_ASSERT(offset_j == chunk_size_full);
+         } break;
+         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+-            // TODO other simple backend may be better
+-            ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
+-            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
++            // 0157: read from a headless device when there is one (ticket 40)
++            const size_t j_rd = ggml_backend_meta_mirror_read_index(n_backends, [&](size_t j) {
++                return ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, j));
++            });
++            ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j_rd);
++            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j_rd);
+             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+         } break;
+         default: {
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -352,6 +352,7 @@
+     bool has_simdgroup_mm;
+     bool use_mm_manual;
+     bool has_unified_memory;
++    bool is_headless;        // 0157: drives no display (MTLDevice.isHeadless)
+     // wave64 decode (experimental, opt-in): run the parameterized f16/q8_0 mat-vec
+     // kernels on the GPU for GCN/Vega instead of falling back to the CPU.
+     bool wave64_decode;
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2098,6 +2098,7 @@
+                 }
+ 
+                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
++                dev->props.is_headless        = dev->mtl_device.isHeadless;
+ 
+                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+                 dev->props.has_bfloat |= [dev->mtl_device supportsFamily:MTLGPUFamilyApple6];
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -1606,7 +1606,16 @@
+     return true;
+ }
+ 
++// 0157 (ticket 40): lets the meta backend read mirrored tensors back from a card that drives no display
++static bool ggml_backend_metal_dev_is_headless(ggml_backend_dev_t dev) {
++    return dev != nullptr && dev->context != nullptr &&
++        ggml_metal_device_get_props((ggml_metal_device_t) dev->context)->is_headless;
++}
++
+ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_dev_is_headless") == 0) {
++        return (void *)ggml_backend_metal_dev_is_headless;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_metal_comm_init;
+     }

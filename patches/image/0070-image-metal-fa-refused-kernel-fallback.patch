@@ -1,0 +1,72 @@
+# image/0070: a flash-attention kernel the driver refuses falls back to the tile kernel instead of crashing
+#
+# SPDX-License-Identifier: MIT
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# Ticket .scratch/xeonllm-0-2/issues/39. On a FirePro D700 the driver refuses to compile
+# kernel_flash_attn_ext_pf_amd_dk128_kf16_vf16 ("exceed the local data storage limit"). The failed pipeline
+# was passed to ggml_metal_pipeline_max_theads_per_threadgroup and sd-cli died with SIGSEGV after the text
+# encoder, on every head-128 model (Z-Image Turbo, 2026-12-09, 4 of 4 runs). The refusal is now remembered
+# (no recompile per call), logged once as a warning, and the tile kernel takes the prefill, as in the llama
+# engine (metal FA refusal handling there).
+#
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -9,10 +9,13 @@
+ #include "ggml-metal-device.h"
+ 
+ #include <cassert>
+ #include <algorithm>
+ #include <limits>
++#include <mutex>
++#include <set>
++#include <string>
+ #include <cmath>
+ 
+ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
+     if (!t) {
+         return { nullptr, 0 };
+@@ -3286,18 +3289,39 @@
+             if (!fa_nomask_off && props_dev->simd_width == 32 && (ne00 == 64 || ne00 == 128) && !has_mask && !has_sinks &&
+                 op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16) {
+                 snprintf(fa_pf_pipeline, sizeof(fa_pf_pipeline), "kernel_flash_attn_ext_pf_amd_nomask_dk%d", (int) ne00);
+             }
+ 
+-            auto pipeline = ggml_metal_library_get_pipeline(lib, fa_pf_pipeline);
+-            if (!pipeline.pipeline) {
+-                pipeline = ggml_metal_library_compile_pipeline(lib, fa_pf_pipeline, fa_pf_pipeline, nullptr);
++            // image/0070: a driver can refuse this kernel (on a FirePro D700 the head-128 one exceeds its 32 KB of
++            // threadgroup memory: "exceed the local data storage limit"). The refusal used to be dereferenced and
++            // sd-cli crashed with SIGSEGV on every head-128 model (Z-Image). Remember the refusal, say so once,
++            // and let the tile kernel take the prefill, as the llama engine does.
++            static std::mutex fa_pf_refused_mtx;
++            static std::set<std::string> fa_pf_refused;
++            bool refused;
++            {
++                std::lock_guard<std::mutex> lock(fa_pf_refused_mtx);
++                refused = fa_pf_refused.count(fa_pf_pipeline) != 0;
++            }
++            ggml_metal_pipeline_with_params pipeline = {};
++            if (!refused) {
++                pipeline = ggml_metal_library_get_pipeline(lib, fa_pf_pipeline);
++                if (!pipeline.pipeline) {
++                    pipeline = ggml_metal_library_compile_pipeline(lib, fa_pf_pipeline, fa_pf_pipeline, nullptr);
++                }
++                if (!pipeline.pipeline) {
++                    std::lock_guard<std::mutex> lock(fa_pf_refused_mtx);
++                    if (fa_pf_refused.insert(fa_pf_pipeline).second) {
++                        GGML_LOG_WARN("%s: the driver refused %s; the tile kernel takes the prefill\n", __func__, fa_pf_pipeline);
++                    }
++                    refused = true;
++                }
+             }
+ 
+             // it fits in registers with nothing to spare; a compiler bump could
+             // push it under the 256 threads it dispatches
+-            if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256) {
++            if (!refused && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256) {
+                 ggml_metal_encoder_set_pipeline(enc, pipeline);
+                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                 ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+                 ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+                 ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);

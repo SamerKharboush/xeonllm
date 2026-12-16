@@ -1,0 +1,250 @@
+# whisper/0029: a graph on a discrete card is cut into command buffers of at most 8 nodes, plus per-graph GPU-time stats
+#
+# SPDX-License-Identifier: MIT
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# What (ggml/src/ggml-metal/ggml-metal-context.m):
+# - GGML_METAL_MAX_COMMAND_BUFFERS 8 -> 128. Init and free now walk every slot, including the last one,
+#   which the loops skipped before.
+# - On a device without unified memory, each graph uses as many buffers as it needs for at most
+#   XEON_MTL_MAX_NODES_PER_CB nodes per buffer (default 8; 0 = off). The main thread's share is capped
+#   the same way. Apple Silicon is unchanged.
+# - Synchronize checks every slot, since a long graph fills slots a short one leaves alone.
+# - Buffers from index 2 up are committed as they are encoded when no capture runs. Before, with an
+#   abort callback set (whisper sets one), only the capture path committed them, so a graph using more
+#   than 2 buffers would never finish.
+# - XEON_MTL_CB_STATS=1 prints, per graph, the largest and summed buffer GPU time, in the llama
+#   engine's line format (metal/0081): "ggml_metal: <dev> cb stats: n_tokens=0 n_nodes=N n_cb=B max=X ms sum=Y ms".
+#
+# - ggml-metal-device.m: the queues have room for 512 outstanding buffers. The default of 64 blocks
+#   a 129-buffer graph while the previous graph is still in flight; this showed up as a hang on 2026-12-08.
+#
+# Why: whisper ran every graph in 2 buffers: the main thread's tenth, then the rest in one. A seconds-long
+# command buffer on a FirePro D700 hangs the GPU past the watchdog and the Mac panics (the same hazard
+# llama's metal/0078 and 0081 bound). A large-v3-turbo encode is 32 layers x 1500 positions. Ticket:
+# .scratch/xeonllm-0-3/issues/22-whisper-cb-bound.md.
+#
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -11,13 +11,16 @@
+ 
+ #import <Metal/Metal.h>
+ 
++#include <stdatomic.h>
++
+ #undef MIN
+ #undef MAX
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+ #define MAX(a, b) ((a) > (b) ? (a) : (b))
+ 
+ // max number of MTLCommandBuffer used to submit a graph for processing
+-#define GGML_METAL_MAX_COMMAND_BUFFERS 8
++// XeonLLM whisper/0029: up to 128, so a graph on a discrete card can be cut into short buffers
++#define GGML_METAL_MAX_COMMAND_BUFFERS 128
+ #define GGML_METAL_MAX_PREFETCH_STAGES 8
+ 
+ struct ggml_metal_command_buffer {
+@@ -82,6 +85,8 @@
+ 
+     // command buffer state
+     int n_cb;           // number of extra threads used to submit the command buffers
++    int n_cb_set;       // n_cb as set by ggml_metal_set_n_cb; n_cb grows for one graph past max_nodes_cb
++    int max_nodes_cb;   // XEON_MTL_MAX_NODES_PER_CB: nodes per command buffer on a discrete card, 0 = off
+     int n_nodes_0;      // number of nodes submitted by the main thread
+     int n_nodes_1;      // remaining number of nodes submitted by the n_cb threads
+     int n_nodes_per_cb;
+@@ -108,6 +113,56 @@
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
+ };
++
++// XEON_MTL_CB_STATS=1: one line per graph with its largest and summed command-buffer GPU time, in
++// the same format as the llama engine's (metal/0081)
++struct xeon_cb_graph {
++    _Atomic int      n_left;
++    _Atomic uint64_t max_ns;
++    _Atomic uint64_t sum_ns;
++    int  n_nodes;
++    int  n_bufs;
++    char name[64];
++};
++
++static bool xeon_cb_stats_on(void) {
++    static int st = -1;
++    if (st < 0) {
++        const char * e = getenv("XEON_MTL_CB_STATS");
++        st = (e != NULL && strcmp(e, "0") != 0) ? 1 : 0;
++    }
++    return st == 1;
++}
++
++static void xeon_cb_release(struct xeon_cb_graph * g) {
++    if (atomic_fetch_sub_explicit(&g->n_left, 1, memory_order_acq_rel) != 1) {
++        return;
++    }
++    fprintf(stderr, "ggml_metal: %s cb stats: n_tokens=0 n_nodes=%d n_cb=%d max=%.1f ms sum=%.1f ms\n",
++            g->name, g->n_nodes, g->n_bufs,
++            atomic_load_explicit(&g->max_ns, memory_order_relaxed)/1e6, atomic_load_explicit(&g->sum_ns, memory_order_relaxed)/1e6);
++    free(g);
++}
++
++static void xeon_cb_attach(id<MTLCommandBuffer> cb, struct xeon_cb_graph * g) {
++    if (g == NULL) {
++        return;
++    }
++    atomic_fetch_add_explicit(&g->n_left, 1, memory_order_relaxed);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
++        const double t0 = [b GPUStartTime];
++        const double t1 = [b GPUEndTime];
++        if (t1 > t0) {
++            const uint64_t d = (uint64_t)((t1 - t0)*1e9);
++            atomic_fetch_add_explicit(&g->sum_ns, d, memory_order_relaxed);
++            uint64_t m = atomic_load_explicit(&g->max_ns, memory_order_relaxed);
++            while (d > m) {
++                if (atomic_compare_exchange_weak(&g->max_ns, &m, d)) break;
++            }
++        }
++        xeon_cb_release(g);
++    }];
++}
+ 
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev, bool prefetch) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+@@ -210,9 +265,17 @@
+ 
+     res->has_error = false;
+ 
++    // whisper/0029: a discrete card (no unified memory) cuts every graph into buffers of at most
++    // XEON_MTL_MAX_NODES_PER_CB nodes (default 8, 0 = off): one long buffer on a D700 hangs the
++    // GPU past the watchdog and the Mac panics
++    {
++        const char * v = getenv("XEON_MTL_MAX_NODES_PER_CB");
++        res->max_nodes_cb = props_dev->has_unified_memory ? 0 : (v ? MAX(0, atoi(v)) : 8);
++    }
++
+     res->gf = nil;
+     res->encode_async = nil;
+-    for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
++    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         res->cmd_bufs[i].obj = nil;
+     }
+ 
+@@ -249,7 +312,7 @@
+         free(ctx->xlinks[i].host);
+     }
+ 
+-    for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
++    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         if (ctx->cmd_bufs[i].obj) {
+             [ctx->cmd_bufs[i].obj release];
+         }
+@@ -308,9 +371,8 @@
+ 
+     // check status of all command buffers
+     {
+-        const int n_cb = ctx->n_cb;
+-
+-        for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
++        // every slot: a bounded graph fills slots a shorter graph leaves alone (whisper/0029)
++        for (int cb_idx = 0; cb_idx <= GGML_METAL_MAX_COMMAND_BUFFERS; ++cb_idx) {
+             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+             if (!cmd_buf) {
+                 continue;
+@@ -911,10 +973,27 @@
+     }
+ 
+     // number of nodes encoded by the main thread (empirically determined)
+-    const int n_main = MAX(64, 0.1*gf->n_nodes);
++    int n_main = MAX(64, 0.1*gf->n_nodes);
+ 
+     // number of threads in addition to the main thread
+-    const int n_cb = ctx->n_cb;
++    int n_cb = ctx->n_cb_set > 0 ? ctx->n_cb_set : ctx->n_cb;
++
++    // whisper/0029: no buffer holds more than max_nodes_cb nodes on a discrete card
++    if (ctx->max_nodes_cb > 0) {
++        n_main = MIN(n_main, ctx->max_nodes_cb);
++        const int rest = MAX(0, gf->n_nodes - MIN(n_main, gf->n_nodes));
++        n_cb = MAX(n_cb, MIN(GGML_METAL_MAX_COMMAND_BUFFERS, (rest + ctx->max_nodes_cb - 1)/ctx->max_nodes_cb));
++    }
++    ctx->n_cb = n_cb;
++
++    struct xeon_cb_graph * cbg = NULL;
++    if (xeon_cb_stats_on()) {
++        cbg = calloc(1, sizeof(*cbg));
++        atomic_store(&cbg->n_left, 1);
++        cbg->n_nodes = gf->n_nodes;
++        cbg->n_bufs  = n_cb + 1;
++        snprintf(cbg->name, sizeof(cbg->name), "%s", ctx->name);
++    }
+ 
+     // keep the memory wired
+     ggml_metal_device_rsets_keep_alive(ctx->dev);
+@@ -985,6 +1064,7 @@
+                 [ctx->cmd_bufs[n_cb].obj release];
+             }
+             ctx->cmd_bufs[n_cb].obj = cmd_buf;
++            xeon_cb_attach(cmd_buf, cbg);
+ 
+             [cmd_buf enqueue];
+ 
+@@ -1004,6 +1084,7 @@
+                 [ctx->cmd_bufs[cb_idx].obj release];
+             }
+             ctx->cmd_bufs[cb_idx].obj = cmd_buf;
++            xeon_cb_attach(cmd_buf, cbg);
+ 
+             // always enqueue the first two command buffers
+             // enqueue all of the command buffers if we don't need to abort
+@@ -1018,6 +1099,10 @@
+ 
+         dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+ 
++        if (cbg != NULL) {
++            xeon_cb_release(cbg); // the graph's own reference; the line prints when the last buffer completes
++        }
++
+         // for debugging: block until graph is computed
+         //[ctx->cmd_buf_last waitUntilCompleted];
+ 
+@@ -1130,6 +1215,7 @@
+ }
+ 
+ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
++    ctx->n_cb_set = MIN(n_cb, GGML_METAL_MAX_COMMAND_BUFFERS);
+     if (ctx->n_cb != n_cb) {
+         ctx->n_cb = MIN(n_cb, GGML_METAL_MAX_COMMAND_BUFFERS);
+ 
+@@ -1184,7 +1270,9 @@
+ 
+         ggml_metal_op_free(ctx_op);
+ 
+-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
++        // whisper/0029: past index 1 the later buffers are committed in order by the capture path only;
++        // with no capture running, commit here, or a bounded graph with an abort callback never finishes
++        if (cb_idx < 2 || ctx->abort_callback == NULL || !ctx->capture_started) {
+             [cmd_buf commit];
+         }
+     });
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -839,7 +839,9 @@
+         }
+ 
+         if (dev->mtl_device) {
+-            dev->mtl_queue = [dev->mtl_device newCommandQueue];
++            // whisper/0029: a bounded graph holds up to 129 buffers, and the previous graph's may still be in
++            // flight; the default queue (64) blocks the encoder forever
++            dev->mtl_queue = [dev->mtl_device newCommandQueueWithMaxCommandBufferCount:512];
+             if (dev->mtl_queue == nil) {
+                 GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+             }
+@@ -1207,7 +1209,7 @@
+ void * ggml_metal_device_acquire_queue(ggml_metal_device_t dev, bool * owned) {
+     *owned = false;
+ 
+-    id<MTLCommandQueue> queue = [dev->mtl_device newCommandQueue];
++    id<MTLCommandQueue> queue = [dev->mtl_device newCommandQueueWithMaxCommandBufferCount:512]; // whisper/0029
+     if (queue == nil) {
+         return dev->mtl_queue;
+     }

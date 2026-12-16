@@ -71,7 +71,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
  #include <exception>
  #include <limits>
  #include <memory>
-@@ -90,6 +92,219 @@
+@@ -90,6 +92,220 @@
          return e && strcmp(e, "1") == 0;
      }();
      return v;
@@ -120,11 +120,12 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +static xeon_guard_trace_state xeon_guard_trace;
 +
 +// 0147: count non-finite values in a host copy of t (F32/F16/BF16 only). first_at is the flat
-+// index of the first one; skipped is set for any other type, a quantized tensor or no buffer.
++// index of the first one; skipped is set for any other type, a quantized tensor, no buffer, or a
++// non-contiguous view (a tensor-split buffer cannot copy one out: ticket 40; its parent is checked).
 +static int64_t xeon_guard_trace_nonfinite(const ggml_tensor * t, int64_t & first_at, bool & skipped) {
 +    first_at = -1;
 +    skipped = true;
-+    if (t->buffer == nullptr || ggml_is_quantized(t->type)) {
++    if (t->buffer == nullptr || ggml_is_quantized(t->type) || !ggml_is_contiguous(t)) {
 +        return 0;
 +    }
 +    const int64_t n = ggml_nelements(t);
@@ -180,7 +181,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +        nf = "not-computed";
 +    } else if (s->buffer == nullptr) {
 +        nf = "unchecked";
-+    } else if (ggml_is_quantized(s->type)) {
++    } else if (ggml_is_quantized(s->type) && ggml_is_contiguous(s)) {
 +        std::vector<uint8_t> host(ggml_nbytes(s));
 +        ggml_backend_tensor_get(s, host.data(), 0, host.size());
 +        const size_t row = ggml_row_size(s->type, s->ne[0]);
@@ -291,7 +292,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
  }
  
  static common_speculative_output_limits server_output_limits(const common_params & params) {
-@@ -1317,6 +1532,12 @@
+@@ -1317,6 +1533,12 @@
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -304,7 +305,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
          llama_init = common_init_from_params(params_base);
  
          model_tgt = llama_init->model();
-@@ -3268,6 +3489,12 @@
+@@ -3268,6 +3490,12 @@
              if (non_finite) {
                  LOG_ERR("srv  %12.*s: XEON_GUARD non-finite logits slot=%d n_past=%d\n", 12, __func__, slot.id, (int) slot.prompt.tokens.size());
                  xeon_guard_fired = true;
@@ -317,7 +318,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
                  send_error(slot, "engine produced non-finite logits; cache cleared", ERROR_TYPE_SERVER);
                  slot.release();
                  slot.i_batch = -1;
-@@ -4372,6 +4599,9 @@
+@@ -4372,6 +4600,9 @@
              }
          });
  

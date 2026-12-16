@@ -336,6 +336,12 @@ final class VideoGenerator: ObservableObject {
                   seed: Int, fps: Int, gpuIndex: Int,
                   initImagePath: String = "") {
         guard !isBusy else { return }
+        // ticket 38: the video models are not measured on a card without unified memory
+        guard ImageGPUGuard.allowsVideo(gpuIndex: gpuIndex) else {
+            state = .failed(ImageGPUGuard.code)
+            onFinish?()
+            return
+        }
         lastPrompt = prompt; lastSeed = seed; lastFPS = fps
         lastWidth = width; lastHeight = height; lastFrameCount = frameCount
         lastModelName = model.name
@@ -386,6 +392,7 @@ final class VideoGenerator: ObservableObject {
         env["XEON_MM_WIDE_DISABLE"] = "1"
         // Split each graph into enough command buffers to clear the GPU watchdog.
         env["GGML_METAL_NCB"] = String(VideoGenLimits.nCB)
+        ImageGPUGuard.applySplits(to: &env, gpuIndices: [gpuIndex])
         env["XEON_VAE_TILE_YIELD_MS"] = "100"
         env["XEON_FA_AMD"] = "1"
         let devices = MTLCopyAllDevices()

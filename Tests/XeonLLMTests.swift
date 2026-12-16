@@ -3026,6 +3026,16 @@ final class CompactionTests: XCTestCase {
         XCTAssertTrue(GPURecovery.reports("error: Caused GPU Timeout Error (00000002:kIOAccelCommandBufferCallbackErrorTimeout)"))
         XCTAssertTrue(GPURecovery.reports("ggml_metal_graph_compute: backend is in error state from a previous command buffer failure"))
         XCTAssertFalse(GPURecovery.reports("srv  log_server_r: request: POST /v1/chat/completions 127.0.0.1 200"))
+        // ticket 27: NaN logits stay for the whole launch, so the guard's line restarts the engine too
+        let guardLine: Substring = "2.08.414.520 E srv  xeon_guard_l: XEON_GUARD non-finite logits slot=0 n_past=5433"
+        XCTAssertTrue(GPURecovery.reports(guardLine))
+        XCTAssertTrue(GPURecovery.reportsInvalidResults(guardLine))
+        XCTAssertFalse(GPURecovery.reportsInvalidResults("error: Caused GPU Timeout Error (00000002:kIOAccelCommandBufferCallbackErrorTimeout)"))
+        let nanError = ChatStore.errorObject(#"{"error":{"code":500,"message":"engine produced non-finite logits; cache cleared","type":"server_error"}}"#)
+        XCTAssertTrue(ChatStore.isGPUFailure(nanError))
+        let told = ChatStore.gpuFailureMessage(told: "engine produced non-finite logits; cache cleared", outlook: .restarting)
+        XCTAssertFalse(told.contains("non-finite"), told)
+        XCTAssertTrue(told.contains("invalid numbers"), told)
         // a cut connection is not told as a GPU failure
         XCTAssertFalse(ChatStore.cutConnectionMessage().contains("GPU"))
     }
@@ -3252,8 +3262,8 @@ final class ShellWordsTests: XCTestCase {
 
 final class UpdateCheckerTests: XCTestCase {
     func testVersionComparison() {
-        XCTAssertTrue(UpdateChecker.isVersion("0.2.11", newerThan: "0.2.10"))
         XCTAssertTrue(UpdateChecker.isVersion("0.2.12", newerThan: "0.2.11"))
+        XCTAssertTrue(UpdateChecker.isVersion("0.2.13", newerThan: "0.2.12"))
         XCTAssertTrue(UpdateChecker.isVersion("0.82", newerThan: "0.81.1"))
         XCTAssertTrue(UpdateChecker.isVersion("1.0", newerThan: "0.81.1"))
         XCTAssertTrue(UpdateChecker.isVersion("0.81.2", newerThan: "0.81.1"))
@@ -3400,44 +3410,44 @@ final class SystemPromptResolutionTests: XCTestCase {
 
 final class ReleaseNotesRangeTests: XCTestCase {
     private func d(_ s: String) -> Date { UpdateChecker.isoDate.date(from: s)! }
-    /// No release published after v0.2.11 (2026-12-03).
+    /// No release published after v0.2.12 (2026-12-03).
     private var list: [(String, String, Date)] {
-        [("0.2.11", "v029", d("2026-12-03T10:00:00Z")),
+        [("0.2.12", "v029", d("2026-12-03T10:00:00Z")),
          ("0.87.31-beta.8", "beta", d("2026-11-13T18:01:33Z")),
          ("0.81.66", "old", d("2026-01-05T10:00:00Z"))]
     }
 
     func testBetaNumberedAboveReleaseIsNotNewer() {
-        let out = UpdateChecker.notesToShow(all: list, current: "0.2.11")
-        XCTAssertEqual(out.map(\.0), ["0.2.11"],
-                       "0.87.31-beta.8 sorts above 0.2.11 numerically but is older by date")
+        let out = UpdateChecker.notesToShow(all: list, current: "0.2.12")
+        XCTAssertEqual(out.map(\.0), ["0.2.12"],
+                       "0.87.31-beta.8 sorts above 0.2.12 numerically but is older by date")
     }
 
     func testReleasePublishedAfterCurrentIsShown() {
-        let withNewer = [("0.2.11", "new", d("2026-12-03T10:00:00Z"))] + list
-        let out = UpdateChecker.notesToShow(all: withNewer, current: "0.2.10")
-        XCTAssertEqual(out.map(\.0), ["0.2.11"])
+        let withNewer = [("0.2.12", "new", d("2026-12-03T10:00:00Z"))] + list
+        let out = UpdateChecker.notesToShow(all: withNewer, current: "0.2.11")
+        XCTAssertEqual(out.map(\.0), ["0.2.12"])
     }
 
     func testBetaRunningShowsLaterRelease() {
-        let out = UpdateChecker.notesToShow(all: [("0.2.11", "v029", d("2026-12-03T10:00:00Z")),
+        let out = UpdateChecker.notesToShow(all: [("0.2.12", "v029", d("2026-12-03T10:00:00Z")),
                                                  ("0.87.31-beta.8", "beta", d("2026-11-13T18:01:33Z"))],
                                             current: "0.87.31-beta.8")
-        XCTAssertEqual(out.map(\.0), ["0.2.11"])
+        XCTAssertEqual(out.map(\.0), ["0.2.12"])
     }
 
     func testRunningVersionNotOnGitHubShowsNewestByDate() {
         let out = UpdateChecker.notesToShow(all: list, current: "0.3.0-dev")
-        XCTAssertEqual(out.map(\.0), ["0.2.11"])
+        XCTAssertEqual(out.map(\.0), ["0.2.12"])
     }
 
     func testUpToDateShowsOnlyTheCurrentVersion() {
-        let out = UpdateChecker.notesToShow(all: list, current: "0.2.11")
-        XCTAssertEqual(out.map(\.0), ["0.2.11"])
+        let out = UpdateChecker.notesToShow(all: list, current: "0.2.12")
+        XCTAssertEqual(out.map(\.0), ["0.2.12"])
     }
 
     func testEmptyListShowsNothing() {
-        XCTAssertTrue(UpdateChecker.notesToShow(all: [], current: "0.2.11").isEmpty)
+        XCTAssertTrue(UpdateChecker.notesToShow(all: [], current: "0.2.12").isEmpty)
     }
 }
 

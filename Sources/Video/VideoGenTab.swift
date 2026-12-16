@@ -39,6 +39,7 @@ struct VideoControls: View {
     private var canSubmit: Bool {
         !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && installed && VideoGenerator.engineInstalled
+            && ImageGPUGuard.allowsVideo(gpuIndex: gpuIndex)
     }
     private var vramFraction: Double {
         VideoGenLimits.vramFraction(width: size.width, height: size.height, frames: frames,
@@ -267,6 +268,10 @@ struct VideoControls: View {
                     Label(AppInfo.branded("Generate video"), systemImage: "sparkles").frame(maxWidth: .infinity)
                 }
                 .glassButton(prominent: true).controlSize(.large).disabled(!canSubmit)
+                if !ImageGPUGuard.allowsVideo(gpuIndex: gpuIndex) {
+                    Label(AppInfo.branded(ImageGPUGuard.message), systemImage: "exclamationmark.shield")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             } else {
                 Button { addToQueue() } label: {
                     Label(AppInfo.branded("Add to queue"), systemImage: "text.badge.plus").frame(maxWidth: .infinity)
@@ -364,6 +369,7 @@ struct VideoControls: View {
         switch why {
         case "OOM": return AppInfo.branded("Out of VRAM. Lower the resolution or frame count.")
         case "TIMEOUT": return AppInfo.branded("The GPU timed out. Lower the resolution or frame count.")
+        case ImageGPUGuard.code: return AppInfo.branded(ImageGPUGuard.message)
         default: return why
         }
     }

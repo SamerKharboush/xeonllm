@@ -1,0 +1,366 @@
+# image/0069: name the ops of the largest command buffer, and optional splits for single heavy kernels
+#
+# SPDX-License-Identifier: MIT
+# XeonLLM, a fork of ToshLLM (https://github.com/engeldlgado/toshllm). Credit to the ToshLLM authors.
+#
+# Ticket .scratch/xeonllm-0-2/issues/39. With image/0068, SD 1.5 at 512x512 still has a single node of about
+# 95 ms on a FirePro D700, so a finer node cap cannot bring its buffers under 100 ms.
+# - XEON_MTL_CB_STATS=1 also prints max-ops=: op name and shapes of every node in the largest buffer.
+# - XEON_SD_FA_QCHUNK=n: flash attention without a mask runs as attentions over query-row slices of n rows,
+#   joined with concat. Each query row is computed on its own, so the result is the same bytes.
+# - XEON_SD_CONV_MAX_GMAC=g: a convolution's matrix multiply is cut into slices of output channels of at
+#   most about g GMAC (multiples of 32 channels), joined with concat. Same bytes, same reason.
+# - XEON_SD_LINEAR_MAX_GMAC=g: a linear layer over many tokens (a DiT's projections and MLP) is cut into
+#   token slices of at most about g GMAC (multiples of 32 tokens), joined with concat. Same bytes.
+# - XEON_SD_FA_MAX_GMAC=g: also bounds an attention slice by cost, about g GMAC of query-key products in
+#   multiples of 32 rows (the smaller of this and FA_QCHUNK wins). Needed where the driver refuses the fast
+#   kernel and the tile kernel runs a 1024-row attention for about 160 ms (Z-Image, head size 128).
+# Slices are joined pairwise (ggml_ext_vec_concat), and with any split set a runner graph gets MAX_GRAPH_SIZE
+# nodes: a split 1024px Z-Image step overflowed Z-Image's 20480.
+# All the splits are off when unset; the app sets them on a discrete card once they are measured.
+#
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -10,10 +10,11 @@
+ #import <Foundation/Foundation.h>
+ 
+ #import <Metal/Metal.h>
+ 
+ #include <stdatomic.h>
++#include <os/lock.h>
+ 
+ #undef MIN
+ #undef MAX
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+ #define MAX(a, b) ((a) > (b) ? (a) : (b))
+@@ -23,10 +24,11 @@
+ #define GGML_METAL_MAX_COMMAND_BUFFERS 4096
+ #define GGML_METAL_MAX_PREFETCH_STAGES 8
+ 
+ struct ggml_metal_command_buffer {
+     id<MTLCommandBuffer> obj;
++    char * xdesc; // image/0069: the ops this buffer encodes, for XEON_MTL_CB_STATS (NULL when off)
+ };
+ 
+ struct ggml_metal {
+     char name[128];
+ 
+@@ -121,10 +123,12 @@
+     _Atomic uint64_t max_ns;
+     _Atomic uint64_t sum_ns;
+     int  n_nodes;
+     int  n_bufs;
+     char name[64];
++    os_unfair_lock lock;
++    char max_ops[512]; // image/0069: the ops of the largest buffer
+ };
+ 
+ static bool xeon_cb_stats_on(void) {
+     static int st = -1;
+     if (st < 0) {
+@@ -136,36 +140,68 @@
+ 
+ static void xeon_cb_release(struct xeon_cb_graph * g) {
+     if (atomic_fetch_sub_explicit(&g->n_left, 1, memory_order_acq_rel) != 1) {
+         return;
+     }
+-    fprintf(stderr, "ggml_metal: %s cb stats: n_tokens=0 n_nodes=%d n_cb=%d max=%.1f ms sum=%.1f ms\n",
++    fprintf(stderr, "ggml_metal: %s cb stats: n_tokens=0 n_nodes=%d n_cb=%d max=%.1f ms sum=%.1f ms max-ops=%s\n",
+             g->name, g->n_nodes, g->n_bufs,
+-            atomic_load_explicit(&g->max_ns, memory_order_relaxed)/1e6, atomic_load_explicit(&g->sum_ns, memory_order_relaxed)/1e6);
++            atomic_load_explicit(&g->max_ns, memory_order_relaxed)/1e6, atomic_load_explicit(&g->sum_ns, memory_order_relaxed)/1e6,
++            g->max_ops[0] ? g->max_ops : "-");
+     free(g);
+ }
+ 
+-static void xeon_cb_attach(id<MTLCommandBuffer> cb, struct xeon_cb_graph * g) {
++// image/0069: returns the buffer's op-list slot (filled while encoding, read when the buffer completes)
++static char * xeon_cb_attach(id<MTLCommandBuffer> cb, struct xeon_cb_graph * g) {
+     if (g == NULL) {
+-        return;
++        return NULL;
+     }
++    char * desc = calloc(1, 512);
+     atomic_fetch_add_explicit(&g->n_left, 1, memory_order_relaxed);
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+         const double t0 = [b GPUStartTime];
+         const double t1 = [b GPUEndTime];
+         if (t1 > t0) {
+             const uint64_t d = (uint64_t)((t1 - t0)*1e9);
+             atomic_fetch_add_explicit(&g->sum_ns, d, memory_order_relaxed);
+-            uint64_t m = atomic_load_explicit(&g->max_ns, memory_order_relaxed);
+-            while (d > m) {
+-                if (atomic_compare_exchange_weak(&g->max_ns, &m, d)) break;
++            os_unfair_lock_lock(&g->lock);
++            if (d > atomic_load_explicit(&g->max_ns, memory_order_relaxed)) {
++                atomic_store_explicit(&g->max_ns, d, memory_order_relaxed);
++                snprintf(g->max_ops, sizeof(g->max_ops), "%s", desc);
+             }
++            os_unfair_lock_unlock(&g->lock);
+         }
++        free(desc);
+         xeon_cb_release(g);
+     }];
++    return desc;
+ }
+ 
++// image/0069: "OP[ne0,ne1,ne2,ne3]<-[src0 ne]x[src1 ne]" per node, separated by ';'
++static void xeon_cb_describe(char * desc, struct ggml_cgraph * gf, int idx_start, int idx_end) {
++    if (desc == NULL) {
++        return;
++    }
++    size_t n = 0;
++    for (int i = idx_start; i < idx_end && n < 480; ++i) {
++        const struct ggml_tensor * t = ggml_graph_node(gf, i);
++        if (ggml_is_empty(t) || t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
++            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
++            continue;
++        }
++        n += snprintf(desc + n, 512 - n, "%s%s[%lld,%lld,%lld,%lld]", n ? ";" : "", ggml_op_desc(t),
++                      (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
++        for (int j = 0; j < 2 && n < 480; ++j) {
++            const struct ggml_tensor * src = t->src[j];
++            if (src == NULL) {
++                break;
++            }
++            n += snprintf(desc + n, 512 - n, "%s[%lld,%lld,%lld,%lld]", j ? "x" : "<-",
++                          (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3]);
++        }
++    }
++}
++
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev, bool prefetch) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+ 
+ #if TARGET_OS_OSX && !GGML_METAL_NDEBUG
+     // Show all the Metal device instances in the system
+@@ -1064,11 +1100,11 @@
+ 
+             if (ctx->cmd_bufs[n_cb].obj) {
+                 [ctx->cmd_bufs[n_cb].obj release];
+             }
+             ctx->cmd_bufs[n_cb].obj = cmd_buf;
+-            xeon_cb_attach(cmd_buf, cbg);
++            ctx->cmd_bufs[n_cb].xdesc = xeon_cb_attach(cmd_buf, cbg);
+ 
+             [cmd_buf enqueue];
+ 
+             ctx->encode_async(n_cb);
+         }
+@@ -1084,11 +1120,11 @@
+ 
+             if (ctx->cmd_bufs[cb_idx].obj) {
+                 [ctx->cmd_bufs[cb_idx].obj release];
+             }
+             ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+-            xeon_cb_attach(cmd_buf, cbg);
++            ctx->cmd_bufs[cb_idx].xdesc = xeon_cb_attach(cmd_buf, cbg);
+ 
+             // always enqueue the first two command buffers
+             // enqueue all of the command buffers if we don't need to abort
+             if (cb_idx < 2 || ctx->abort_callback == NULL) {
+                 [cmd_buf enqueue];
+@@ -1252,10 +1288,13 @@
+             idx_end   = n_nodes_0 + (MIN((cb_idx == n_cb_l - 1) ? n_nodes_1 : (cb_idx + 1) * n_nodes_per_cb, n_nodes_1));
+         }
+ 
+         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+ 
++        xeon_cb_describe(ctx->cmd_bufs[cb_idx].xdesc, ctx->gf, idx_start, idx_end);
++        ctx->cmd_bufs[cb_idx].xdesc = NULL;
++
+         ggml_metal_op_t ctx_op = ggml_metal_op_init(
+             ctx->dev,
+             cmd_buf,
+             ctx->gf,
+             idx_start,
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -1,8 +1,10 @@
+ #include "core/ggml_extend.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <utility>
+ 
+ #include "core/ggml_extend_backend.h"
+ 
+@@ -213,10 +215,48 @@
+                              ggml_tensor* b,
+                              bool force_prec_f32,
+                              float scale) {
+     if (scale != 1.f) {
+         x = ggml_ext_scale(ctx, x, scale);
++    }
++    // image/0069: XEON_SD_LINEAR_MAX_GMAC=g cuts a linear layer over many tokens into token slices of at most
++    // about g GMAC (multiples of 32 tokens), each its own graph node, joined with concat. A token's output
++    // row is the same dot products whichever slice it is in, so the result is the same bytes. 0/unset = off.
++    static const double linear_max_gmac = [] {
++        const char* e = getenv("XEON_SD_LINEAR_MAX_GMAC");
++        return e != nullptr ? atof(e) : 0.0;
++    }();
++    if (linear_max_gmac > 0.0 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
++        const int64_t K    = x->ne[0];
++        const int64_t T    = x->ne[1] * x->ne[2] * x->ne[3];
++        const double gmac  = (double)K * (double)w->ne[1] * (double)T / 1e9;
++        if (gmac > linear_max_gmac && T >= 64) {
++            const int64_t ne1 = x->ne[1], ne2 = x->ne[2], ne3 = x->ne[3];
++            int64_t n_parts   = (int64_t)std::ceil(gmac / linear_max_gmac);
++            int64_t t_part    = (T + n_parts - 1) / n_parts;
++            t_part            = std::max<int64_t>(32, (t_part + 31) / 32 * 32);
++            ggml_tensor* x2   = ggml_reshape_2d(ctx, x, K, T);
++            std::vector<ggml_tensor*> parts;
++            for (int64_t t0 = 0; t0 < T; t0 += t_part) {
++                const int64_t n_t = std::min(t_part, T - t0);
++                ggml_tensor* part = ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x2, K, n_t, x2->nb[1], t0 * x2->nb[1]));
++                if (force_prec_f32) {
++                    ggml_mul_mat_set_prec(part, GGML_PREC_F32);
++                }
++                parts.push_back(part);
++            }
++            // joined pairwise: n log n copies instead of the n^2 of a growing chain (1024px Z-Image)
++            ggml_tensor* r = ggml_ext_vec_concat(ctx, parts, 1);
++            x = ggml_reshape_4d(ctx, r, r->ne[0], ne1, ne2, ne3);
++            if (scale != 1.f) {
++                x = ggml_ext_scale(ctx, x, 1.f / scale);
++            }
++            if (b != nullptr) {
++                x = ggml_add_inplace(ctx, x, b);
++            }
++            return x;
++        }
+     }
+     if (x->ne[2] * x->ne[3] > 1024) {
+         // workaround: avoid ggml cuda error
+         int64_t ne2 = x->ne[2];
+         int64_t ne3 = x->ne[3];
+@@ -432,12 +472,47 @@
+         x  = ggml_ext_pad_ext(ctx, nullptr, x, p0, p0, p1, p1, 0, 0, 0, 0, circular_x, circular_y);
+         p0 = 0;
+         p1 = 0;
+     }
+ 
++    // image/0069: XEON_SD_CONV_MAX_GMAC=g cuts a convolution's matrix multiply into slices of output
++    // channels of at most about g GMAC each, each its own graph node, so one large conv does not hold a
++    // discrete Metal card past the ~100 ms command-buffer line. Every output element is the same dot
++    // product, so the result is the same bytes. 0 or unset = ggml_conv_2d as is.
++    static const double conv_max_gmac = [] {
++        const char* e = getenv("XEON_SD_CONV_MAX_GMAC");
++        return e != nullptr ? atof(e) : 0.0;
++    }();
+     if (direct) {
+         x = ggml_conv_2d_direct(ctx, w, x, s0, s1, p0, p1, d0, d1);
++    } else if (conv_max_gmac > 0.0 && ggml_is_contiguous(w)) {
++        ggml_tensor* im2col = ggml_im2col(ctx, w, x, s0, s1, p0, p1, d0, d1, true,
++                                          w->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16);
++        const int64_t K   = w->ne[0] * w->ne[1] * w->ne[2];
++        const int64_t OC  = w->ne[3];
++        const int64_t P   = im2col->ne[1] * im2col->ne[2] * im2col->ne[3];
++        const double gmac = (double)K * (double)P * (double)OC / 1e9;
++        ggml_tensor* a2   = ggml_reshape_2d(ctx, im2col, im2col->ne[0], P);  // [P, K]
++        ggml_tensor* w2   = ggml_reshape_2d(ctx, w, K, OC);                  // [OC, K]
++        ggml_tensor* r    = nullptr;
++        if (gmac > conv_max_gmac && OC >= 64) {
++            int64_t n_parts = (int64_t)std::ceil(gmac / conv_max_gmac);
++            int64_t oc_part = (OC + n_parts - 1) / n_parts;
++            oc_part         = std::max<int64_t>(32, (oc_part + 31) / 32 * 32);
++            std::vector<ggml_tensor*> parts;
++            for (int64_t oc0 = 0; oc0 < OC; oc0 += oc_part) {
++                const int64_t n_oc = std::min(oc_part, OC - oc0);
++                ggml_tensor* wv    = ggml_view_2d(ctx, w2, K, n_oc, w2->nb[1], oc0 * w2->nb[1]);
++                ggml_tensor* part  = ggml_mul_mat(ctx, a2, wv);  // [n_oc, P]
++                parts.push_back(part);
++            }
++            r = ggml_ext_vec_concat(ctx, parts, 1);
++        } else {
++            r = ggml_mul_mat(ctx, a2, w2);  // [OC, P]
++        }
++        r = ggml_reshape_4d(ctx, r, im2col->ne[1], im2col->ne[2], im2col->ne[3], OC);  // [OC, N, OH, OW]
++        x = ggml_cont(ctx, ggml_permute(ctx, r, 0, 1, 3, 2));                          // [N, OC, OH, OW]
+     } else {
+         x = ggml_conv_2d(ctx, w, x, s0, s1, p0, p1, d0, d1);
+     }
+     if (scale != 1.f) {
+         x = ggml_ext_scale(ctx, x, 1.f / scale);
+@@ -772,11 +847,50 @@
+             // TODO: figure out if we can bend t5 to work too
+             can_use_flash_attn = can_use_flash_attn && mask->ne[3] == 1;
+         }
+ 
+         if (can_use_flash_attn) {
+-            kqv = build_kqv(q, k, v, mask);
++            // image/0069: on a discrete Metal card one attention over every query can hold the GPU
++            // past the ~100 ms command-buffer line. XEON_SD_FA_QCHUNK=n runs it as ceil(L_q/n) attentions
++            // over query-row slices, each its own graph node (so its own command buffer under image/0068),
++            // and joins them. Each query row is computed alone, so the result is the same bytes.
++            static const int64_t q_chunk = [] {
++                const char* e = getenv("XEON_SD_FA_QCHUNK");
++                return e != nullptr ? (int64_t)atoll(e) : (int64_t)0;
++            }();
++            // XEON_SD_FA_MAX_GMAC=g also bounds a slice by cost: about g GMAC of query-key products
++            // (rows x keys x head size x heads), in multiples of 32 rows. The smaller chunk wins.
++            static const double fa_max_gmac = [] {
++                const char* e = getenv("XEON_SD_FA_MAX_GMAC");
++                return e != nullptr ? atof(e) : 0.0;
++            }();
++            int64_t chunk = q_chunk;
++            if (fa_max_gmac > 0.0) {
++                const double per_row = (double)k->ne[1] * (double)q->ne[0] * (double)q->ne[2] * (double)q->ne[3];
++                int64_t rows         = (int64_t)(fa_max_gmac * 1e9 / per_row) / 32 * 32;
++                rows                 = std::max<int64_t>(32, rows);
++                chunk                = chunk > 0 ? std::min(chunk, rows) : rows;
++            }
++            if (chunk > 0 && mask == nullptr && L_q > chunk) {
++                std::vector<ggml_tensor*> parts;
++                bool ok = true;
++                for (int64_t q0 = 0; q0 < L_q; q0 += chunk) {
++                    const int64_t n_q = std::min(chunk, L_q - q0);
++                    ggml_tensor* q_part = ggml_view_4d(ctx, q, q->ne[0], n_q, q->ne[2], q->ne[3],
++                                                       q->nb[1], q->nb[2], q->nb[3], q0 * q->nb[1]);
++                    ggml_tensor* part = build_kqv(q_part, k, v, nullptr);  // [d_head, n_head, n_q, N]
++                    if (part == nullptr) {
++                        ok = false;
++                        break;
++                    }
++                    parts.push_back(part);
++                }
++                kqv = ok ? ggml_ext_vec_concat(ctx, parts, 2) : nullptr;
++            }
++            if (kqv == nullptr) {
++                kqv = build_kqv(q, k, v, mask);
++            }
+             if (kqv != nullptr) {
+                 if (used_flash_attn != nullptr) {
+                     *used_flash_attn = true;
+                 }
+                 kqv = ggml_view_4d(ctx,
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1,6 +1,7 @@
+ #include <algorithm>
++#include <cstdlib>
+ #include <exception>
+ #include <map>
+ #include <utility>
+ 
+ #include "core/ggml_extend.h"
+@@ -137,10 +138,17 @@
+     ggml_build_forward_expand(gf, one_tensor);
+     ggml_build_forward_expand(gf, zero_int_tensor);
+ }
+ 
+ ggml_cgraph* GGMLRunner::new_graph_custom(size_t graph_size) {
++    // image/0069: the XEON_SD_* splits add nodes (a split 1024px Z-Image step overflows its 20480), so
++    // with any of them set a graph gets the runner's largest size; compute_ctx is sized for it already.
++    static const bool xeon_splits = getenv("XEON_SD_FA_QCHUNK") || getenv("XEON_SD_FA_MAX_GMAC") ||
++                                    getenv("XEON_SD_CONV_MAX_GMAC") || getenv("XEON_SD_LINEAR_MAX_GMAC");
++    if (xeon_splits) {
++        graph_size = std::max<size_t>(graph_size, MAX_GRAPH_SIZE);
++    }
+     if (weight_adapter) {
+         graph_size += weight_adapter->get_extra_graph_size();
+     }
+     return ggml_new_graph_custom(compute_ctx, graph_size, false);
+ }

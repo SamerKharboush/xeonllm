@@ -3302,7 +3302,9 @@ final class ServerController: ObservableObject {
             }
             if GPURecovery.reports(line), state == .running, let settings = launchedSettings, let failed = process {
                 if GPURecovery.shared.admit(port: currentPort) {
-                    autoPlanNote = AppInfo.branded("A GPU job did not finish in time and the engine could no longer use the GPU; the server was restarted. Send the last message again.")
+                    autoPlanNote = GPURecovery.reportsInvalidResults(line)
+                        ? AppInfo.branded("The GPU returned invalid numbers (NaN) and the engine would keep doing so until relaunched; the server was restarted. Send the last message again.")
+                        : AppInfo.branded("A GPU job did not finish in time and the engine could no longer use the GPU; the server was restarted. Send the last message again.")
                     // the request in flight gets its error before the process goes
                     Task { [weak self] in
                         try? await Task.sleep(for: .seconds(3))
