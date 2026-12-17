@@ -216,6 +216,151 @@ final class BehaviourRecorderTests: XCTestCase {
         return out
     }
 
+    // MARK: - family 3a: the chat stream as the app reads it
+
+    func testRecordChatStream() async throws {
+        func chunk(_ o: [String: Any]) -> String {
+            "data: " + String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self)
+        }
+        func delta(_ d: [String: Any], finish: String? = nil) -> String {
+            var c: [String: Any] = ["index": 0, "delta": d]
+            if let finish { c["finish_reason"] = finish }
+            return chunk(["choices": [c]])
+        }
+        let scripts: [(String, String)] = [
+            ("plain", [delta(["role": "assistant"]), delta(["content": "Hel"]), delta(["content": "lo"]),
+                       delta([:], finish: "stop"),
+                       chunk(["choices": [], "usage": ["prompt_tokens": 12, "completion_tokens": 2],
+                              "timings": ["cache_n": 3, "prompt_n": 9, "prompt_ms": 120.5, "predicted_n": 2, "predicted_ms": 40.0,
+                                          "draft_n": 8, "draft_n_accepted": 6]]),
+                       "data: [DONE]"].joined(separator: "\n\n") + "\n\n"),
+            ("reasoning+crlf", [chunk(["prompt_progress": ["processed": 50, "total": 200]]),
+                                chunk(["prompt_progress": ["processed": 250, "total": 200]]),
+                                delta(["reasoning_content": "think "]), delta(["reasoning_content": ""]),
+                                delta(["content": "line\u{2028}two"]), delta(["content": "é"], finish: "length"),
+                                "data: [DONE]"].joined(separator: "\r\n\r\n") + "\r\n"),
+            ("tools", [delta(["tool_calls": [["index": 0, "id": "call_1", "type": "function", "function": ["name": "get_", "arguments": "{\"q\":"]]]]),
+                       delta(["tool_calls": [["index": 0, "function": ["name": "weather", "arguments": "\"Madrid\"}"]]]]),
+                       delta(["tool_calls": [["index": 2, "function": ["name": "later", "arguments": "{}"]]]]),
+                       delta(["tool_calls": [["function": ["arguments": "x"]]]]),
+                       delta(["tool_calls": [] as [Any]]),
+                       delta([:], finish: "tool_calls")].joined(separator: "\n\n")),
+            ("gpu error", [delta(["content": "par"]),
+                           chunk(["error": ["type": "engine_gpu_error", "message": "compute error on MTL0"]])].joined(separator: "\n\n")),
+            ("gpu error by message", chunk(["error": ["type": "server_error", "message": "XEON_GUARD non-finite logits at token 3"]])),
+            ("context overflow", chunk(["error": ["type": "exceed_context_size_error", "message": "too big",
+                                                  "n_prompt_tokens": 40000, "n_ctx": 32768]])),
+            ("string error", chunk(["error": "model unloaded"])),
+            ("empty error", chunk(["error": ["message": ""]])),
+            ("junk", "event: ping\n: comment\ndata: {not json\ndata: [1,2]\ndata:no-space\n\ndata: " + "{\"timings\":{\"prompt_ms\":5}}" + "\n"),
+            ("no trailing newline", delta(["content": "end"])),
+        ]
+        var cases: [(String, Any, Any)] = []
+        for (name, body) in scripts {
+            var acc = ChatStreamAccumulator()
+            var events: [[String: Any]] = []
+            var error: Any = NSNull()
+            let bytes = AsyncStream<UInt8> { c in for b in Array(body.utf8) { c.yield(b) }; c.finish() }
+            do {
+                for try await line in bytes.streamLines {
+                    if let e = try acc.consume(line) {
+                        events.append(["content": e.receivedContent, "toolCall": e.receivedToolCall,
+                                       "progress": e.progress as Any? ?? NSNull(), "completed": e.completed])
+                    } else {
+                        events.append(["ignored": line])
+                    }
+                }
+            } catch let e as StreamError {
+                error = ["message": e.message, "fromServer": e.fromServer, "gpu": e.gpu,
+                         "contextTokens": e.contextTokens as Any? ?? NSNull()]
+            }
+            let t = acc.timings
+            cases.append(("ChatStreamAccumulator.consume", ["name": name, "body": body], [
+                "events": events, "error": error, "reasoning": acc.reasoning, "visible": acc.visible,
+                "usage": acc.usage.map { [$0.prompt, $0.completion] } as Any? ?? NSNull(),
+                "timings": t.map { ["cachedTokens": $0.cachedTokens as Any? ?? NSNull(), "promptTokens": $0.promptTokens as Any? ?? NSNull(),
+                                    "promptMilliseconds": $0.promptMilliseconds as Any? ?? NSNull(),
+                                    "generatedTokens": $0.generatedTokens as Any? ?? NSNull(),
+                                    "generationMilliseconds": $0.generationMilliseconds as Any? ?? NSNull(),
+                                    "promptTokensPerSecond": $0.promptTokensPerSecond as Any? ?? NSNull(),
+                                    "generationTokensPerSecond": $0.generationTokensPerSecond as Any? ?? NSNull()] } as Any? ?? NSNull(),
+                "mtpAccept": acc.mtpAccept as Any? ?? NSNull(), "finishReason": acc.finishReason as Any? ?? NSNull(),
+                "toolCalls": acc.toolCalls.map { ["serverID": $0.serverID as Any? ?? NSNull(), "name": $0.name, "arguments": $0.arguments] },
+            ]))
+        }
+        for (prompt, completion, maxTokens, context) in [(100, 50, 0, 151), (100, 50, 0, 4096), (100, 50, 64, 4096), (100, 64, 64, 4096)] {
+            cases.append(("ChatStore.cutByContext", ["prompt": prompt, "completion": completion, "maxTokens": maxTokens, "context": context],
+                          ChatStore.cutByContext(usage: (prompt, completion), maxTokens: maxTokens, context: context)))
+        }
+        for (cid, model) in [("6F9619FF-8B86-D011-B42D-00C04FC964FF", nil), ("6F9619FF-8B86-D011-B42D-00C04FC964FF", "qwen/a b&c=d+e?f#g")] as [(String, String?)] {
+            let identity = ChatStreamIdentity.value(conversationID: UUID(uuidString: cid)!, model: model)
+            cases.append(("ChatStreamIdentity", ["conversationID": cid, "model": model as Any? ?? NSNull()], [
+                "identity": identity,
+                "resume": ChatStreamIdentity.resumeURL(port: 18099, identity: identity, from: 42)?.absoluteString as Any? ?? NSNull(),
+                "stop": ChatStreamIdentity.stopURL(port: 18099, identity: identity)?.absoluteString as Any? ?? NSNull(),
+            ]))
+        }
+        try write("chat-stream", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
+    // MARK: - family 9: benchmark results
+
+    func testRecordBenchmarkResults() throws {
+        let stored: [String] = [
+            // 0.1.x shape: no workload sizes, raw llama-bench
+            #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","date":786000000,"model":"Qwen3-8B-Q4_K_M.gguf","ncmoe":0,"pp":412.5,"tg":51.2}"#,
+            #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC96400","date":786000100.5,"model":"Qwen3.6-35B-A3B-Q6_K.gguf","ncmoe":24,"pp":37.5,"tg":7.8,"ctk":"q8_0","ctv":"q8_0","engine":"bundled","fa":"amd-gpu","gpu":"Split · 2 GPUs","peer":true,"ppN":2048,"tgN":256,"depth":4096,"engineSha16":"0123456789abcdef","ubatch":1024,"batch":1024,"splitMode":"layer","device":"0,1","threads":12,"appVersion":"0.2.12"}"#,
+            #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC96401","date":786000200,"model":"Ornith-1.0-35B-A3B-Q4_K_M.gguf","ncmoe":30,"dmoeK":4,"dynamicMoe":"dmoe_bounded","pp":27.7,"tg":7.8,"kind":"real","accept":0.734,"tgN":200,"depth":0,"fa":"standard-cpu","engine":"custom","shared":true}"#,
+            #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC96402","date":786000300,"model":"LFM3-1.7B-F16.gguf","ncmoe":12,"dynamicMoe":"legacy_offload","pp":225.9,"tg":19.5,"kind":"real","depth":512,"fa":"off","ctk":"f16","ctv":"q4_0"}"#,
+            #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC96403","date":786000400,"model":"MiniCPM5-1B-Q8_0.gguf","ncmoe":0,"dmoeK":2,"pp":680.1,"tg":59.7,"fa":"standard-auto","ppN":512,"tgN":128,"appVersion":null}"#,
+            #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC96404","date":786000500,"model":"x","ncmoe":0,"dynamicMoe":"full_gpu","pp":1,"tg":1,"fa":"weird"}"#,
+        ]
+        let decoder = JSONDecoder()
+        var results: [BenchResult] = []
+        var cases: [(String, Any, Any)] = []
+        for json in stored {
+            let r = try decoder.decode(BenchResult.self, from: Data(json.utf8))
+            results.append(r)
+            let back = try JSONSerialization.jsonObject(with: JSONEncoder().encode(r))
+            cases.append(("BenchResult.decode", json, [
+                "shortModel": r.shortModel, "quantization": r.quantization, "configLabel": r.configLabel,
+                "dynamicMoeLabel": r.dynamicMoeLabel as Any? ?? NSNull(), "faLabel": r.faLabel as Any? ?? NSNull(),
+                "workloadDisplayLine": r.workloadDisplayLine, "engineIdentityLine": r.engineIdentityLine,
+                "storageLine": r.storageLine, "encoded": back,
+            ]))
+        }
+        for (i, a) in results.enumerated() {
+            for (j, b) in results.enumerated() where i != j {
+                cases.append(("BenchResult.notLikeForLikeReason", ["a": i, "b": j], a.notLikeForLikeReason(vs: b) as Any? ?? NSNull()))
+            }
+        }
+        let logs = [
+            "ggml_metal_init: AMD FirePro D700 - 6143 MiB free\nload_tensors: MTL0_Private model buffer size =  4403.49 MiB\nllama_kv_cache: MTL0_Private KV buffer size =   576.00 MiB\nllama_context: MTL0_Private compute buffer size =   304.75 MiB\n",
+            "device 0 - 12271 MiB free\nMTL0_Private model buffer size = 7000 MiB\nMTL0_Private RS buffer size = 12.5 MiB\n",
+            "no buffers here",
+            "AMD - 0 MiB free\nMTL0_Private model buffer size = 100.0 MiB",
+            "x - 6000 MiB free\nMTL0_Private model buffer size = 0.0 MiB",
+        ]
+        for log in logs {
+            cases.append(("BenchmarkController.vramFraction", log, BenchmarkController.vramFraction(fromLog: log) as Any? ?? NSNull()))
+        }
+        let table = "| model | size | params | backend | ngl | ot | test | t/s |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| qwen35moe 35B | 26 GiB | 35 B | Metal | 99 | " + ServerSettings.expertsOnHostOverride + "     | pp512 | 37.50 ± 0.20 |\n| x | y | z | Metal | 99 | none | tg128 | 7.80 ± 0.01 |"
+        cases.append(("BenchmarkOutputBuffer.readable", table, BenchmarkOutputBuffer.readable(table)))
+        cases.append(("BenchmarkOutputBuffer.readable", "plain", BenchmarkOutputBuffer.readable("plain")))
+        for (pp, vram, ceiling) in [([0: 30.0, 10: 41.0, 20: 39.0], [0: 0.99, 10: 0.92, 20: 0.80], 0.95),
+                                    ([4: 10.0], [4: 1.0], 0.9), ([:], [:], 0.9), ([1: 5.0, 2: 6.0], [:], 0.9)] as [([Int: Double], [Int: Double], Double)] {
+            cases.append(("BenchmarkController.bestSweepCandidate",
+                          ["pp": pp.map { [$0.key, $0.value] }.sorted { ($0[0] as! Int) < ($1[0] as! Int) },
+                           "vram": vram.map { [$0.key, $0.value] }.sorted { ($0[0] as! Int) < ($1[0] as! Int) }, "ceiling": ceiling],
+                          BenchmarkController.bestSweepCandidate(pp: pp, vram: vram, ceiling: ceiling) as Any? ?? NSNull()))
+        }
+        for (low, cliff, margin) in [(10, nil, 3), (10, 12, 3), (10, 30, 3), (10, 9, 3), (0, nil, 0)] as [(Int, Int?, Int)] {
+            cases.append(("BenchmarkController.sweepHeadroomCandidate", ["lowestSafe": low, "cliff": cliff as Any? ?? NSNull(), "margin": margin],
+                          BenchmarkController.sweepHeadroomCandidate(lowestSafe: low, cliff: cliff, margin: margin)))
+        }
+        try write("benchmark-results", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
     // MARK: - family 10: hardware -> estimate
 
     static let recorderMachines: [(String, HardwareInfo)] = {

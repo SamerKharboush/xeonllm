@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use xl_core::settings::{self, Store, Value as SValue};
 use xl_core::hardware::{self, estimator, GpuDevice, HardwareInfo, MemoryEstimate, ModelSpec};
+use xl_core::bench::{self, BenchResult};
 use xl_core::{gguf, images, launch, model_name, subtitles};
 
 struct Case {
@@ -290,6 +291,42 @@ fn hardware_estimates_match_the_swift_app() {
                     "estimatedVRAMGB": if p.estimated_vram_gb.is_finite() { json!(p.estimated_vram_gb) } else { json!("inf") },
                     "budgetGB": p.budget_gb})
             }
+            _ => return None,
+        })
+    });
+}
+
+#[test]
+fn benchmark_results_match_the_swift_app() {
+    let cases = load("benchmark-results");
+    let results: Vec<BenchResult> = cases
+        .iter()
+        .filter(|c| c.func == "BenchResult.decode")
+        .map(|c| serde_json::from_str(c.input.as_str().unwrap()).unwrap())
+        .collect();
+    let pairs = |v: &Value| -> BTreeMap<i64, f64> {
+        v.as_array().unwrap().iter().map(|p| (p[0].as_i64().unwrap(), p[1].as_f64().unwrap())).collect()
+    };
+    replay("benchmark-results", |func, input| {
+        Some(match func {
+            "BenchResult.decode" => {
+                let r: BenchResult = serde_json::from_str(input.as_str().unwrap()).unwrap();
+                json!({"shortModel": r.short_model(), "quantization": r.quantization(), "configLabel": r.config_label(),
+                    "dynamicMoeLabel": r.dynamic_moe_label(), "faLabel": r.fa_label(),
+                    "workloadDisplayLine": r.workload_display_line(), "engineIdentityLine": r.engine_identity_line(),
+                    "storageLine": r.storage_line(), "encoded": serde_json::to_value(&r).unwrap()})
+            }
+            "BenchResult.notLikeForLikeReason" => {
+                let (a, b) = (input["a"].as_u64().unwrap() as usize, input["b"].as_u64().unwrap() as usize);
+                json!(results[a].not_like_for_like_reason(&results[b]))
+            }
+            "BenchmarkController.vramFraction" => json!(bench::vram_fraction_from_log(input.as_str().unwrap())),
+            "BenchmarkOutputBuffer.readable" => json!(bench::readable_output(input.as_str().unwrap())),
+            "BenchmarkController.bestSweepCandidate" => {
+                json!(bench::best_sweep_candidate(&pairs(&input["pp"]), &pairs(&input["vram"]), input["ceiling"].as_f64().unwrap()))
+            }
+            "BenchmarkController.sweepHeadroomCandidate" => json!(bench::sweep_headroom_candidate(
+                input["lowestSafe"].as_i64().unwrap(), input["cliff"].as_i64(), input["margin"].as_i64().unwrap())),
             _ => return None,
         })
     });
