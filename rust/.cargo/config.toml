@@ -1,0 +1,5 @@
+# The Mac Pro 6,1 Xeon is Ivy Bridge-EP: AVX + F16C, no AVX2, no FMA.
+# Every binary must pass the AVX2/FMA scan from specs/release-contract.md.
+[build]
+rustflags = ["-C", "target-cpu=ivybridge"]
+jobs = 2

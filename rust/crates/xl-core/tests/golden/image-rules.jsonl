@@ -1,0 +1,134 @@
+{"fn":"ImageGenerator.splitBackendSpec","input":null,"output":"diffusion=mtl0,te=mtl1,vae=mtl1"}
+{"fn":"ImageGenerator.splitBackendSpec","input":"","output":"diffusion=mtl0,te=mtl1,vae=mtl1"}
+{"fn":"ImageGenerator.splitBackendSpec","input":"vae=cpu","output":"diffusion=mtl0,te=mtl1,vae=cpu"}
+{"fn":"ImageGenerator.splitBackendSpec","input":"clip=cpu,unet=mtl1","output":"diffusion=mtl1,te=cpu,vae=mtl1"}
+{"fn":"ImageGenerator.splitBackendSpec","input":"t5xxl=cpu, tae = mtl0","output":"diffusion=mtl0,te=cpu,vae=mtl0"}
+{"fn":"ImageGenerator.splitBackendSpec","input":"junk","output":"diffusion=mtl0,te=mtl1,vae=mtl1"}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"SD 1.5","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"SD 1.5","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"SD 1.5","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"SD 1.5","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"SD 1.5","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"SD 1.5","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"SD 1.5","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"SD 1.5","output":1.6799999999999999}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Z-Image Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Z-Image Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Z-Image Turbo","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Z-Image Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Z-Image Turbo","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Z-Image Turbo","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Z-Image Turbo","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Z-Image Turbo","output":3.5}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"SDXL Turbo","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"SDXL Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"SDXL Turbo","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"SDXL Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"SDXL Turbo","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"SDXL Turbo","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"SDXL Turbo","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"SDXL Turbo","output":6.5999999999999996}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 (Q3)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 (Q3)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 (Q3)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 (Q3)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 (Q3)","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 (Q3)","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 (Q3)","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 (Q3)","output":3.27}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 Turbo (Q3)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 Turbo (Q3)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 Turbo (Q3)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 Turbo (Q3)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 Turbo (Q3)","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 Turbo (Q3)","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 Turbo (Q3)","requested":20},"output":8}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 Turbo (Q3)","output":3.6099999999999999}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Flux.2 klein 4B","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Flux.2 klein 4B","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Flux.2 klein 4B","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Flux.2 klein 4B","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Flux.2 klein 4B","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Flux.2 klein 4B","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Flux.2 klein 4B","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Flux.2 klein 4B","output":2.46}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1","output":4.2000000000000002}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 Turbo","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 Turbo","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 Turbo","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 Turbo","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 Turbo","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 Turbo","requested":20},"output":8}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 Turbo","output":4.2000000000000002}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Flux.2 klein 9B","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Flux.2 klein 9B","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Flux.2 klein 9B","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Flux.2 klein 9B","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Flux.2 klein 9B","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Flux.2 klein 9B","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Flux.2 klein 9B","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Flux.2 klein 9B","output":5.5999999999999996}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Flux.1 schnell","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Flux.1 schnell","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Flux.1 schnell","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Flux.1 schnell","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Flux.1 schnell","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Flux.1 schnell","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Flux.1 schnell","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Flux.1 schnell","output":6.4000000000000004}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 (Q6)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 (Q6)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 (Q6)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 (Q6)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 (Q6)","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 (Q6)","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 (Q6)","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 (Q6)","output":6}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 Turbo (Q6)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 Turbo (Q6)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 Turbo (Q6)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 Turbo (Q6)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 Turbo (Q6)","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 Turbo (Q6)","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 Turbo (Q6)","requested":20},"output":8}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 Turbo (Q6)","output":6.7199999999999998}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image","output":11.300000000000001}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 (Q8)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 (Q8)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 (Q8)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 (Q8)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 (Q8)","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 (Q8)","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 (Q8)","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 (Q8)","output":7.6900000000000004}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Qwen-Image 2.1 Turbo (Q8)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Qwen-Image 2.1 Turbo (Q8)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Qwen-Image 2.1 Turbo (Q8)","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Qwen-Image 2.1 Turbo (Q8)","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Qwen-Image 2.1 Turbo (Q8)","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Qwen-Image 2.1 Turbo (Q8)","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Qwen-Image 2.1 Turbo (Q8)","requested":20},"output":8}
+{"fn":"ImageGenModel.residentGB","input":"Qwen-Image 2.1 Turbo (Q8)","output":7.6399999999999997}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":512,"model":"Flux.2 dev","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":512,"model":"Flux.2 dev","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":768,"model":"Flux.2 dev","w":512},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":768,"model":"Flux.2 dev","w":512},"output":true}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":true,"h":1024,"model":"Flux.2 dev","w":1024},"output":false}
+{"fn":"ImageGPUGuard.allowsImage","input":{"discrete":false,"h":1024,"model":"Flux.2 dev","w":1024},"output":true}
+{"fn":"ImageGenModel.steps","input":{"model":"Flux.2 dev","requested":20},"output":20}
+{"fn":"ImageGenModel.residentGB","input":"Flux.2 dev","output":19.300000000000001}

@@ -116,6 +116,38 @@ final class BehaviourRecorderTests: XCTestCase {
 
     // MARK: - family 1: settings archive (a scratch defaults suite, never the app's own domain)
 
+    /// Family 8, the whole title parser: the picker's title, quantisation, badges, size and family.
+    func testRecordModelTitles() throws {
+        let names = [
+            "Qwen3-0.6B-Q8_0.gguf", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL.gguf",
+            "Qwen3.6-35B-A3B-DFlash-Q8_0.gguf", "ornith-1.0-35b-Q6_K.gguf", "ornith-1.0-35b-Q6_K-expQ4_K.gguf",
+            "flint-UD-Q5_K_XL.gguf", "Ternary-Bonsai-2-27B-PQ2_0.gguf", "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+            "LFM3-1.7B-F16.gguf", "gemma-3-27b-it-qat-Q4_0.gguf", "gemma-3n-E4B-it-Q8_0.gguf",
+            "Mixtral-8x7B-Instruct-v0.1.Q5_K_M.gguf", "gpt-oss-20b-MXFP4.gguf", "gpt-oss-120b-mxfp4-00001-of-00003.gguf",
+            "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf", "DeepSeek-V3-0324-UD-IQ1_S.gguf", "Llama-3.3-70B-Instruct-IQ2_XS.gguf",
+            "Meta-Llama-3.1-8B-Instruct-abliterated.Q4_K_M.gguf", "phi-4-mini-reasoning-Q4_K_M.gguf",
+            "MiniCPM5-1B-BF16.gguf", "granite-4.0-h-tiny-Q4_K_M.gguf", "Kimi-K2-Instruct-UD-TQ1_0.gguf",
+            "moonlight-16b-a3b-instruct.Q4_K_M.gguf", "SmolLM3-3B-128K-Q4_K_M.gguf", "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf",
+            "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", "mtp-Qwen3-8B-F16.gguf", "Llava-v1.6-vision-7B.Q4_K_M.gguf",
+            "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf", "GLM-4.5-Air-UD-Q2_K_XL.gguf", "QwQ-32B-Q4_K_M.gguf",
+            "Qwen_Qwen3-8B-Q6_K.gguf", "bartowski_Qwen3-14B-GGUF_Qwen3-14B-Q4_K_M.gguf", "TinyLlama-1.1B-Chat-v1.0.Q8_0.gguf",
+            "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf", "Devstral-Small-2505-UD-Q4_K_XL.gguf",
+            "ERNIE-4.5-21B-A3B-PT-Q4_K_M.gguf", "Ling-mini-2.0-Q4_K_M.gguf", "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf",
+            "uncensored-llama-3-8b.Q4_0.gguf", "Hermes-3-Llama-3.1-8B-REAP-Q4_K_M.gguf", "model.safetensors",
+            "70M-test-F32.gguf", "Qwen3-235B-A22B-Thinking-2507-UD-Q2_K_XL-00001-of-00002.gguf", "x",
+            "Base-Coder-7B-Chat-q8_0.gguf", "e5-small-v2-f16.gguf", "nomic-embed-text-v1.5.Q8_0.gguf",
+        ]
+        var cases: [(String, Any, Any)] = []
+        for n in names {
+            let m = ModelName(n)
+            cases.append(("ModelName.init", n, [
+                "title": m.title, "quant": m.quant, "badges": m.badges, "display": m.display,
+                "paramsB": m.paramsB as Any? ?? NSNull(), "family": m.family,
+            ] as [String: Any]))
+        }
+        try write("model-titles", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
     func testRecordSettingsArchive() throws {
         let suite = "dev.xeonllm.recorder.\(UUID().uuidString)"
         guard let d = UserDefaults(suiteName: suite) else { throw XCTSkip("no scratch defaults suite") }

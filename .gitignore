@@ -25,3 +25,6 @@ research/
 reference/
 tools/calibrate/results/
 next.md
+
+# v0.3 Rust workspace build output
+rust/target/
