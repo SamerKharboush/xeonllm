@@ -9,12 +9,15 @@
 //! `tests/golden/`), byte for byte.
 
 pub mod bench;
+pub mod catalog;
 pub mod gguf;
+pub mod gpu_arch;
 pub mod hardware;
 pub mod hub;
 pub mod images;
 pub mod launch;
 pub mod model_name;
+pub mod server;
 pub mod settings;
 pub mod settings_keys;
 pub mod subtitles;

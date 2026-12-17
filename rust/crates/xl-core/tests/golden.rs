@@ -184,12 +184,93 @@ fn image_rules_match_the_swift_app() {
 /// The launch helpers that need no hardware; `arguments` and `environment` replay once the settings model is ported.
 #[test]
 fn launch_helpers_match_the_swift_app() {
-    let ported = |f: &str| !matches!(f, "ServerSettings.arguments" | "ServerSettings.environment");
-    replay_only("engine-launch", ported, |func, input| {
+    use xl_core::server::{FixedKey, LaunchContext, ModelPrefs, NoTools, ServerSettings};
+    // The recorder's two fixture models, byte for byte (`BehaviourRecorderTests.gguf`).
+    let dir = std::env::temp_dir().join(format!("xl-core-launch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = |name: &str, values: &[(&str, u32)]| {
+        let mut d = b"GGUF".to_vec();
+        d.extend(3u32.to_le_bytes());
+        d.extend(0u64.to_le_bytes());
+        d.extend((values.len() as u64).to_le_bytes());
+        for (k, v) in values {
+            d.extend((k.len() as u64).to_le_bytes());
+            d.extend(k.as_bytes());
+            d.extend(4u32.to_le_bytes());
+            d.extend(v.to_le_bytes());
+        }
+        std::fs::write(dir.join(name), d).unwrap();
+    };
+    fixture("Dense-8B-Q4_K_M.gguf", &[("llama.block_count", 36), ("llama.attention.head_count", 32)]);
+    fixture("Moe-35B-A3B-Q6_K.gguf", &[("qwen35moe.block_count", 40), ("qwen35moe.expert_count", 256), ("qwen35moe.expert_used_count", 8)]);
+    let fixtures = dir.to_string_lossy().into_owned();
+    // The machine the cases were recorded on: a Mac Pro 6,1 with two FirePro D700, no card excluded, and none of
+    // the per-model choices set (the test host's defaults domain is empty).
+    let inherited: BTreeMap<String, String> = [("HOME", "/Users/test"), ("PATH", "/usr/bin:/bin")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let ctx = LaunchContext {
+        hardware: HardwareInfo {
+            cpu_brand: "Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz".into(),
+            physical_cores: 12,
+            logical_cores: 24,
+            ram_gb: 64.0,
+            arch: "x86_64".into(),
+            model: "Mac Pro (MacPro6,1)".into(),
+            os_version: "macOS 15.7".into(),
+            gpus: vec![GpuDevice::new(0, "AMD FirePro D700", 6144), GpuDevice::new(1, "AMD FirePro D700", 6144)],
+        },
+        excluded_cards: Default::default(),
+        vram: vec![],
+        peer_bridge_override: Some(false),
+        apple_silicon: false,
+        app_version: "0.2.12".into(),
+        inherited_env: inherited.clone(),
+        merged_path: "/merged/path".into(),
+        chat_ui_args: vec![],
+        prefs: ModelPrefs::default(),
+        keychain: Box::new(FixedKey("k".into())),
+        tools: Box::new(NoTools),
+        app_support: dir.join("support"),
+    };
+    let settings = |input: &Value| ServerSettings {
+        server_binary: "/usr/bin/true".into(),
+        model_path: input["model"].as_str().unwrap().replace("$FIXTURES", &fixtures),
+        port: 18099,
+        ngl: input["ngl"].as_i64().unwrap(),
+        ncmoe: input["ncmoe"].as_i64().unwrap(),
+        ctx: input["ctx"].as_i64().unwrap(),
+        threads: 6,
+        flash_attn: input["flashAttn"].as_str().unwrap().into(),
+        no_mmap: input["noMmap"].as_bool().unwrap(),
+        jinja: true,
+        vram_reserve_mb: 1024,
+        gpu_index: -1,
+        extra_args: input["extraArgs"].as_str().unwrap().into(),
+        cache_type_k: input["cacheTypeK"].as_str().unwrap().into(),
+        cache_type_v: input["cacheTypeV"].as_str().unwrap().into(),
+        mlock: input["mlock"].as_bool().unwrap(),
+        ..Default::default()
+    };
+    let unfix = |s: &str| s.replace(&fixtures, "$FIXTURES");
+    replay("engine-launch", |func, input| {
         Some(match func {
             "ServerSettings.loadMode" => json!(launch::load_mode(input["noMmap"].as_bool().unwrap(), input["mlock"].as_bool().unwrap())),
             "ServerSettings.gpuList(fromCSV:)" => json!(launch::gpu_list(input.as_str())),
             "ServerSettings.contextLabel" => json!(launch::context_label(input.as_i64().unwrap())),
+            "ServerSettings.arguments" => json!(settings(input).arguments(&ctx).iter().map(|a| unfix(a)).collect::<Vec<_>>()),
+            "ServerSettings.environment" => {
+                // the recorder keeps only what the app adds or changes, PATH as a placeholder
+                let env = settings(input).environment(&ctx);
+                let mut out = serde_json::Map::new();
+                for (k, v) in &env {
+                    if inherited.get(k) != Some(v) {
+                        out.insert(k.clone(), if k == "PATH" { json!("$MERGED_USER_SHELL_PATH") } else { json!(unfix(v)) });
+                    }
+                }
+                for k in inherited.keys().filter(|k| !env.contains_key(*k)) {
+                    out.insert(k.clone(), Value::Null);
+                }
+                Value::Object(out)
+            }
             _ => return None,
         })
     });
