@@ -8,7 +8,13 @@
 //! Swift app recorded for it (`Tests/XeonLLMTests/BehaviourRecorderTests.swift`, kept under
 //! `tests/golden/`), byte for byte.
 
+pub mod gguf;
+pub mod hardware;
 pub mod hub;
+pub mod images;
+pub mod launch;
 pub mod model_name;
+pub mod settings;
+pub mod settings_keys;
 pub mod subtitles;
 pub mod url;

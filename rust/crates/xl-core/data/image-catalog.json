@@ -1,0 +1,818 @@
+[
+ {
+  "attnVRAMSq": 3.4e-12,
+  "cfgScale": 7,
+  "components": [
+   {
+    "fileName": "sd-v1-5-Q8_0.gguf",
+    "formerFileNames": [],
+    "kind": "checkpoint",
+    "sizeGB": 1.68,
+    "urlString": "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf"
+   }
+  ],
+  "defaultSteps": 20,
+  "detail": "Tiny and fast. For small GPUs; huge ecosystem of styles.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [],
+  "halfPartials": true,
+  "largeVAETile": null,
+  "maxLongEdge": 768,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 3,
+  "name": "SD 1.5",
+  "nativeLongEdge": 512,
+  "recommendable": true,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": true
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "z_image_turbo-Q4_0.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 3.5,
+    "urlString": "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_0.gguf"
+   },
+   {
+    "fileName": "z_image_ae-f16.gguf",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.16,
+    "urlString": "https://huggingface.co/wbruna/Z-Image-Turbo-sdcpp-GGUF/resolve/main/ae-f16.gguf"
+   },
+   {
+    "fileName": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 2.4,
+    "urlString": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+   }
+  ],
+  "defaultSteps": 8,
+  "detail": "6B, 8 steps, Apache. Fast and photorealistic; the best balance on AMD cards.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [],
+  "halfPartials": false,
+  "largeVAETile": null,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 6,
+  "name": "Z-Image Turbo",
+  "nativeLongEdge": 2048,
+  "recommendable": true,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 5e-13,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "sd_xl_turbo_1.0_fp16.safetensors",
+    "formerFileNames": [],
+    "kind": "checkpoint",
+    "sizeGB": 6.6,
+    "urlString": "https://huggingface.co/stabilityai/sdxl-turbo/resolve/main/sd_xl_turbo_1.0_fp16.safetensors"
+   }
+  ],
+  "defaultSteps": 6,
+  "detail": "3.5B, few steps. Strong quality and compatible with SDXL LoRAs/styles.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [],
+  "halfPartials": true,
+  "largeVAETile": null,
+  "maxLongEdge": 1280,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 6,
+  "name": "SDXL Turbo",
+  "nativeLongEdge": 512,
+  "recommendable": true,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen_image_2.1-Q3_K.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 3.27,
+    "urlString": "https://huggingface.co/leejet/Qwen-Image-2.1-GGUF/resolve/main/qwen_image_2.1-Q3_K.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 25,
+  "detail": "7B. Writes legible text and edits from reference images. Light build for 8 GB cards. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--scheduler",
+   "simple",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 8,
+  "name": "Qwen-Image 2.1 (Q3)",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen-image-2.1-turbo-Q3_K_XL.gguf",
+    "formerFileNames": [
+     "Qwen-Image-2.1-Turbo-AD-Q3_K.gguf"
+    ],
+    "kind": "diffusion",
+    "sizeGB": 3.61,
+    "urlString": "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/5d1f9f759ea877ae556cda88dbec958b62ad3809/qwen-image-2.1-turbo-Q3_K_XL.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 8,
+  "detail": "7B in 8 steps instead of 25. Legible text and edits from references. Light build for 8 GB cards. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 8,
+  "name": "Qwen-Image 2.1 Turbo (Q3)",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [
+   1,
+   0.978453,
+   0.95418,
+   0.926626,
+   0.89508,
+   0.845148,
+   0.704534,
+   0.414568,
+   0
+  ],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "flux-2-klein-4b-Q4_0.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 2.46,
+    "urlString": "https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q4_0.gguf"
+   },
+   {
+    "fileName": "flux2_full_encoder_small_decoder.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.25,
+    "urlString": "https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/resolve/main/full_encoder_small_decoder.safetensors"
+   },
+   {
+    "fileName": "Qwen3-4B-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 2.5,
+    "urlString": "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+   }
+  ],
+  "defaultSteps": 4,
+  "detail": "4B, 4 steps, Apache. The lightest Flux 2: fast, and leaves more VRAM for larger images.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [
+   "--sampling-method",
+   "euler"
+  ],
+  "halfPartials": true,
+  "largeVAETile": null,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 6,
+  "name": "Flux.2 klein 4B",
+  "nativeLongEdge": 0,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen_image_2.1-Q4_K.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 4.2,
+    "urlString": "https://huggingface.co/leejet/Qwen-Image-2.1-GGUF/resolve/main/qwen_image_2.1-Q4_K.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 25,
+  "detail": "7B. Writes legible text inside the image and edits from reference images. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--scheduler",
+   "simple",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 12,
+  "name": "Qwen-Image 2.1",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen-image-2.1-turbo-Q4_K_M.gguf",
+    "formerFileNames": [
+     "Qwen-Image-2.1-Turbo-AD-Q4_K.gguf"
+    ],
+    "kind": "diffusion",
+    "sizeGB": 4.2,
+    "urlString": "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/5d1f9f759ea877ae556cda88dbec958b62ad3809/qwen-image-2.1-turbo-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 8,
+  "detail": "7B in 8 steps instead of 25. Writes legible text and edits from reference images. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 12,
+  "name": "Qwen-Image 2.1 Turbo",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [
+   1,
+   0.978453,
+   0.95418,
+   0.926626,
+   0.89508,
+   0.845148,
+   0.704534,
+   0.414568,
+   0
+  ],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "flux-2-klein-9b-Q4_0.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 5.6,
+    "urlString": "https://huggingface.co/leejet/FLUX.2-klein-9B-GGUF/resolve/main/flux-2-klein-9b-Q4_0.gguf"
+   },
+   {
+    "fileName": "flux2_full_encoder_small_decoder.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.25,
+    "urlString": "https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/resolve/main/full_encoder_small_decoder.safetensors"
+   },
+   {
+    "fileName": "Qwen3-8B-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5,
+    "urlString": "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf"
+   }
+  ],
+  "defaultSteps": 4,
+  "detail": "9B, 4 steps, Apache. Flux 2 quality without the 30 GB download.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [
+   "--sampling-method",
+   "euler"
+  ],
+  "halfPartials": false,
+  "largeVAETile": null,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 10,
+  "name": "Flux.2 klein 9B",
+  "nativeLongEdge": 0,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "flux1-schnell-Q4_0.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 6.4,
+    "urlString": "https://huggingface.co/city96/FLUX.1-schnell-gguf/resolve/main/flux1-schnell-Q4_0.gguf"
+   },
+   {
+    "fileName": "flux_ae-f16.gguf",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.16,
+    "urlString": "https://huggingface.co/wbruna/Z-Image-Turbo-sdcpp-GGUF/resolve/main/ae-f16.gguf"
+   },
+   {
+    "fileName": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "t5",
+    "sizeGB": 2.76,
+    "urlString": "https://huggingface.co/city96/t5-v1_1-xxl-encoder-gguf/resolve/main/t5-v1_1-xxl-encoder-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "clip_l.safetensors",
+    "formerFileNames": [],
+    "kind": "clipL",
+    "sizeGB": 0.23,
+    "urlString": "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors"
+   }
+  ],
+  "defaultSteps": 4,
+  "detail": "12B, 4 steps, Apache. Top prompt adherence.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [],
+  "halfPartials": false,
+  "largeVAETile": null,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 8,
+  "name": "Flux.1 schnell",
+  "nativeLongEdge": 0,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen_image_2.1-Q6_K.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 6,
+    "urlString": "https://huggingface.co/leejet/Qwen-Image-2.1-GGUF/resolve/main/qwen_image_2.1-Q6_K.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 25,
+  "detail": "7B at higher precision, at the same pace as the Q4 build. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--scheduler",
+   "simple",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 12,
+  "name": "Qwen-Image 2.1 (Q6)",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen-image-2.1-turbo-Q6_K_XL.gguf",
+    "formerFileNames": [
+     "Qwen-Image-2.1-Turbo-AD-Q6_K.gguf"
+    ],
+    "kind": "diffusion",
+    "sizeGB": 6.72,
+    "urlString": "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/5d1f9f759ea877ae556cda88dbec958b62ad3809/qwen-image-2.1-turbo-Q6_K_XL.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 8,
+  "detail": "7B in 8 steps, at higher precision. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 12,
+  "name": "Qwen-Image 2.1 Turbo (Q6)",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [
+   1,
+   0.978453,
+   0.95418,
+   0.926626,
+   0.89508,
+   0.845148,
+   0.704534,
+   0.414568,
+   0
+  ],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 2.5,
+  "components": [
+   {
+    "fileName": "qwen-image-Q4_0.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 11.3,
+    "urlString": "https://huggingface.co/city96/Qwen-Image-gguf/resolve/main/qwen-image-Q4_0.gguf"
+   },
+   {
+    "fileName": "qwen_image_vae.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.24,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors"
+   },
+   {
+    "fileName": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 4.5,
+    "urlString": "https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"
+   }
+  ],
+  "defaultSteps": 20,
+  "detail": "20B. Renders legible text inside images. Heavy and slow.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [
+   "--backend",
+   "vae=cpu"
+  ],
+  "halfPartials": false,
+  "largeVAETile": null,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 16,
+  "name": "Qwen-Image",
+  "nativeLongEdge": 0,
+  "recommendable": true,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen_image_2.1-Q8_0.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 7.69,
+    "urlString": "https://huggingface.co/leejet/Qwen-Image-2.1-GGUF/resolve/main/qwen_image_2.1-Q8_0.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 25,
+  "detail": "7B at near-lossless precision, for 16 GB cards and up. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--scheduler",
+   "simple",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 16,
+  "name": "Qwen-Image 2.1 (Q8)",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "qwen-image-2.1-turbo-Q8_0.gguf",
+    "formerFileNames": [
+     "Qwen-Image-2.1-Turbo-Q8_0.gguf"
+    ],
+    "kind": "diffusion",
+    "sizeGB": 7.64,
+    "urlString": "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/5d1f9f759ea877ae556cda88dbec958b62ad3809/qwen-image-2.1-turbo-Q8_0.gguf"
+   },
+   {
+    "fileName": "qwen_image_2.1_vae_bf16.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.68,
+    "urlString": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+   },
+   {
+    "fileName": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 5.03,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+   },
+   {
+    "fileName": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "formerFileNames": [],
+    "kind": "llmVision",
+    "sizeGB": 1.16,
+    "urlString": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+   }
+  ],
+  "defaultSteps": 8,
+  "detail": "7B in 8 steps at near-lossless precision, for 16 GB cards and up. Non-commercial license.",
+  "displayMaxLongEdge": 1920,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--vae-tile-size",
+   "384"
+  ],
+  "halfPartials": true,
+  "largeVAETile": 640,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 16,
+  "minVRAMGB": 16,
+  "name": "Qwen-Image 2.1 Turbo (Q8)",
+  "nativeLongEdge": 2048,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [
+   1,
+   0.978453,
+   0.95418,
+   0.926626,
+   0.89508,
+   0.845148,
+   0.704534,
+   0.414568,
+   0
+  ],
+  "trainedSquareOnly": false
+ },
+ {
+  "attnVRAMSq": 0,
+  "cfgScale": 1,
+  "components": [
+   {
+    "fileName": "flux2-dev-Q4_K_S.gguf",
+    "formerFileNames": [],
+    "kind": "diffusion",
+    "sizeGB": 19.3,
+    "urlString": "https://huggingface.co/city96/FLUX.2-dev-gguf/resolve/main/flux2-dev-Q4_K_S.gguf"
+   },
+   {
+    "fileName": "flux2_full_encoder_small_decoder.safetensors",
+    "formerFileNames": [],
+    "kind": "vae",
+    "sizeGB": 0.25,
+    "urlString": "https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/resolve/main/full_encoder_small_decoder.safetensors"
+   },
+   {
+    "fileName": "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf",
+    "formerFileNames": [],
+    "kind": "textEncoder",
+    "sizeGB": 14.3,
+    "urlString": "https://huggingface.co/unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF/resolve/main/Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf"
+   }
+  ],
+  "defaultSteps": 20,
+  "detail": "32B, the quality reference. Very heavy (34 GB download). Non-commercial license.",
+  "displayMaxLongEdge": 0,
+  "extraArgs": [
+   "--sampling-method",
+   "euler",
+   "--offload-to-cpu"
+  ],
+  "halfPartials": false,
+  "largeVAETile": null,
+  "maxLongEdge": 2048,
+  "maxReferenceImages": 0,
+  "minVRAMGB": 24,
+  "name": "Flux.2 dev",
+  "nativeLongEdge": 0,
+  "recommendable": false,
+  "referenceResolution": 1024,
+  "sigmas": [],
+  "trainedSquareOnly": false
+ }
+]

@@ -216,6 +216,268 @@ final class BehaviourRecorderTests: XCTestCase {
         return out
     }
 
+    // MARK: - family 10: hardware -> estimate
+
+    static let recorderMachines: [(String, HardwareInfo)] = {
+        func hw(_ cpu: String, ram: Double, _ gpus: [GPUDevice]) -> HardwareInfo {
+            HardwareInfo(cpuBrand: cpu, physicalCores: 12, logicalCores: 24, ramGB: ram, arch: "x86_64",
+                         model: "Mac Pro (MacPro6,1)", osVersion: "macOS 12.7", gpus: gpus)
+        }
+        let d700 = { (i: Int) in GPUDevice(index: i, name: "AMD FirePro D700", vramMB: 6144, supportsBF16: false) }
+        return [
+            ("1x D700, 64 GB", hw("Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz", ram: 64, [d700(0)])),
+            ("2x D700, 64 GB", hw("Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz", ram: 64, [d700(0), d700(1)])),
+            ("2x D700, 16 GB", hw("Intel(R) Xeon(R) CPU E5-1650 v2 @ 3.50GHz", ram: 16, [d700(0), d700(1)])),
+            ("Vega II Duo x2", hw("Intel(R) Xeon(R) W-3245 CPU @ 3.20GHz", ram: 192, [
+                GPUDevice(index: 0, name: "AMD Radeon Pro Vega II Duo", vramMB: 32752, peerGroupID: 7, peerCount: 1),
+                GPUDevice(index: 1, name: "AMD Radeon Pro Vega II Duo", vramMB: 32752, peerGroupID: 7, peerCount: 1),
+                GPUDevice(index: 2, name: "AMD Radeon Pro Vega II Duo", vramMB: 32752, peerGroupID: 9, peerCount: 1),
+                GPUDevice(index: 3, name: "AMD Radeon Pro Vega II Duo", vramMB: 32752, peerGroupID: 9, peerCount: 1)])),
+            ("RX 6700 XT", hw("Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz", ram: 32, [
+                GPUDevice(index: 0, name: "AMD Radeon RX 6700 XT", vramMB: 12272)])),
+            ("RX 580 + iGPU + eGPU", hw("Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz", ram: 32, [
+                GPUDevice(index: 0, name: "Intel(R) UHD Graphics 630", vramMB: 1536, isIntegrated: true),
+                GPUDevice(index: 1, name: "AMD Radeon RX 580", vramMB: 8192, isExternal: true)])),
+            ("M2 Max", HardwareInfo(cpuBrand: "Apple M2 Max", physicalCores: 12, logicalCores: 12, ramGB: 64, arch: "arm64",
+                                    model: "Mac (Mac14,6)", osVersion: "macOS 15.5 Sequoia",
+                                    gpus: [GPUDevice(index: 0, name: "Apple M2 Max", vramMB: 49152)])),
+            ("no GPU", hw("Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz", ram: 32, [])),
+        ]
+    }()
+
+    static let recorderSpecs: [(String, ModelSpec)] = [
+        ("dense 0.6B", ModelSpec(fileGB: 0.6, paramsB: 0.6, layers: 28, isMoE: false, kvBytesPerToken: 114688)),
+        ("dense 8B", ModelSpec(fileGB: 4.7, paramsB: 8, layers: 36, isMoE: false, kvBytesPerToken: 147456)),
+        ("dense 14B", ModelSpec(fileGB: 8.4, paramsB: 14.8, layers: 40, isMoE: false, kvBytesPerToken: 163840)),
+        ("dense 27B Q8", ModelSpec(fileGB: 26.6, paramsB: 27, layers: 64, isMoE: false)),
+        ("dense 70B", ModelSpec(fileGB: 40, paramsB: 70, layers: 80, isMoE: false)),
+        ("moe 35B Q6", ModelSpec(fileGB: 26.5, paramsB: 35, layers: 40, isMoE: true, activeParamsB: 3, kvBytesPerToken: 20480,
+                                 expertGB: 24.8)),
+        ("moe 30B Q4 no split", ModelSpec(fileGB: 17.3, paramsB: 30.5, layers: 48, isMoE: true)),
+        ("moe 235B", ModelSpec(fileGB: 132, paramsB: 235, layers: 94, isMoE: true, activeParamsB: 22)),
+        ("lazy table", ModelSpec(fileGB: 12, paramsB: 8, layers: 30, isMoE: false, lazyGB: 6)),
+    ]
+
+    static func estimateJSON(_ e: MemoryEstimate) -> [String: Any] {
+        ["vramGB": e.vramGB, "ramGB": e.ramGB, "suggestedNcmoe": e.suggestedNcmoe, "level": e.level.rawValue,
+         "expectedSpeed": e.expectedSpeed, "placement": e.placement.rawValue]
+    }
+
+    static func machineJSON(_ hw: HardwareInfo) -> [String: Any] {
+        ["cpuBrand": hw.cpuBrand, "physicalCores": hw.physicalCores, "logicalCores": hw.logicalCores, "ramGB": hw.ramGB,
+         "arch": hw.arch, "model": hw.model, "osVersion": hw.osVersion,
+         "gpus": hw.gpus.map { g in
+             ["index": g.index, "name": g.name, "vramMB": g.vramMB, "isExternal": g.isExternal, "isIntegrated": g.isIntegrated,
+              "peerGroupID": Int(g.peerGroupID), "peerCount": g.peerCount, "supportsBF16": g.supportsBF16] as [String: Any]
+         }]
+    }
+
+    static func specJSON(_ s: ModelSpec) -> [String: Any] {
+        ["fileGB": s.fileGB, "paramsB": s.paramsB, "layers": s.layers, "isMoE": s.isMoE, "activeParamsB": s.activeParamsB,
+         "kvBytesPerToken": s.kvBytesPerToken, "expertGB": s.expertGB, "lazyGB": s.lazyGB]
+    }
+
+    func testRecordHardwareEstimates() throws {
+        var cases: [(String, Any, Any)] = []
+        cases.append(("recorder.machines", NSNull(), Self.recorderMachines.map { ["name": $0.0, "hw": Self.machineJSON($0.1)] }))
+        cases.append(("recorder.specs", NSNull(), Self.recorderSpecs.map { ["name": $0.0, "spec": Self.specJSON($0.1)] }))
+        for (mName, hw) in Self.recorderMachines {
+            cases.append(("HardwareInfo.summary", mName, [
+                "cpuShortName": hw.cpuShortName, "vramGB": hw.vramGB, "combinedVramGB": hw.combinedVramGB,
+                "bestGPU": hw.bestGPU?.index as Any? ?? NSNull(), "splitEligible": hw.splitEligibleGPUs.map(\.index),
+                "peerGroups": hw.peerGroups.map { $0.map(\.index) },
+                "modelGroups": HardwareInfo.modelGroups(of: hw.gpus).map { ["name": $0.name, "cards": $0.cards, "gpus": $0.gpus, "vramGB": $0.vramGB] },
+                "topology": GPUPeerTopology.groups(of: hw.gpus).map { ["label": $0.label, "indices": $0.indices] },
+                "bandwidth": Estimator.bandwidthGBs(of: hw.bestGPU), "decodeEfficiency": Estimator.decodeEfficiency(of: hw.bestGPU),
+                "usableOne": Estimator.usableVRAM(hw: hw, splitting: false, devices: 1),
+                "usableSplit": Estimator.usableVRAM(hw: hw, splitting: true, devices: hw.splitEligibleGPUs.count),
+            ]))
+            for (sName, spec) in Self.recorderSpecs {
+                for ctx in [4096, 32768] {
+                    for (kv, multi, tensor) in [(1.0, false, false), (0.53, true, false), (0.3, true, true)] {
+                        let input: [String: Any] = ["machine": mName, "spec": sName, "ctx": ctx, "kvScale": kv,
+                                                    "multiGPU": multi, "tensorSplit": tensor]
+                        cases.append(("Estimator.estimate", input, Self.estimateJSON(
+                            Estimator.estimate(spec: spec, hw: hw, ctx: ctx, kvScale: kv, multiGPU: multi, tensorSplit: tensor))))
+                    }
+                    cases.append(("Estimator.prefersHostPlacement", ["machine": mName, "spec": sName, "ctx": ctx],
+                                  Estimator.prefersHostPlacement(spec: spec, hw: hw, ctx: ctx)))
+                }
+                cases.append(("Estimator.estimate(ncmoeOverride)", ["machine": mName, "spec": sName, "ncmoe": 12],
+                              Self.estimateJSON(Estimator.estimate(spec: spec, hw: hw, ncmoeOverride: 12))))
+            }
+        }
+        for (sName, spec) in Self.recorderSpecs {
+            for devices in [1, 2, 3, 4, 8] {
+                cases.append(("Estimator.tensorSplitScratchGB", ["spec": sName, "devices": devices],
+                              Estimator.tensorSplitScratchGB(spec: spec, devices: devices)))
+            }
+            for (vram, devices, req, kv) in [(6144, 1, 32768, 1.0), (6144, 2, 32768, 1.0), (6144, 2, 16384, 0.53),
+                                             (12272, 1, 131072, 0.3), (0, 1, 8192, 1.0), (6144, 1, 2048, 1.0)] {
+                cases.append(("Estimator.cardFitCtx", ["spec": sName, "perCardVramMB": vram, "devices": devices,
+                                                       "requested": req, "kvScale": kv],
+                              Estimator.cardFitCtx(spec: spec, perCardVramMB: vram, devices: devices, requested: req, kvScale: kv)))
+            }
+            cases.append(("ModelSpec.weightsGB", sName, spec.weightsGB))
+        }
+        for t in ["f16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl", "turbo3", "bogus"] {
+            cases.append(("Estimator.kvTypeScale", t, Estimator.kvTypeScale(t)))
+        }
+        for name in ["AMD FirePro D700", "AMD Radeon Pro Vega II Duo", "AMD Radeon Pro Vega 64X", "AMD Radeon VII",
+                     "AMD Radeon RX 6900 XT", "AMD Radeon RX 6600", "AMD Radeon Pro W5700X", "AMD Radeon RX 7900 XTX",
+                     "Apple M4 Max", "Apple M1", "AMD Radeon Pro 580X", "NVIDIA GeForce GTX 1080"] {
+            let g = GPUDevice(index: 0, name: name, vramMB: 8192)
+            cases.append(("Estimator.bandwidthGBs", name, Estimator.bandwidthGBs(of: g)))
+            cases.append(("Estimator.decodeEfficiency", name, Estimator.decodeEfficiency(of: g)))
+        }
+        for (vram, reserve, base, layers, ncmoe, ctx, kv, dFile, dLayers, dKV) in [
+            (6.0, 1.0, 4.7, 36, 0, 8192, 1.0, 0.6, 5, 16384.0), (6.0, 1.0, 17.3, 48, 30, 16384, 0.53, 0.9, 8, 32768.0),
+            (32.0, 1.5, 17.3, 48, 0, 32768, 1.0, 0.9, 8, 32768.0), (6.0, 6.0, 4.7, 36, 0, 8192, 1.0, 0.6, 5, 16384.0),
+            (12.0, 1.0, 9.0, 40, 10, 65536, 0.3, 1.2, 0, 0), (12.0, 1.0, 9.0, 40, 10, 4096, 0.3, 1.2, 12, 8192.0),
+        ] as [(Double, Double, Double, Int, Int, Int, Double, Double, Int, Double)] {
+            let p = DflashMemoryPlanner.plan(vramGB: vram, reserveGB: reserve, baseFileGB: base, baseLayers: layers, ncmoe: ncmoe,
+                                             ctx: ctx, mainKVScale: kv, draftFileGB: dFile, draftLayers: dLayers,
+                                             draftKVBytesPerToken: dKV)
+            cases.append(("DflashMemoryPlanner.plan", ["vramGB": vram, "reserveGB": reserve, "baseFileGB": base, "baseLayers": layers,
+                                                       "ncmoe": ncmoe, "ctx": ctx, "mainKVScale": kv, "draftFileGB": dFile,
+                                                       "draftLayers": dLayers, "draftKVBytesPerToken": dKV],
+                          ["gpuLayers": p.gpuLayers as Any? ?? NSNull(),
+                           "estimatedVRAMGB": p.estimatedVRAMGB.isFinite ? p.estimatedVRAMGB as Any : "inf", "budgetGB": p.budgetGB]))
+        }
+        try write("hardware-estimates", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
+    // MARK: - family 14: GGUF headers
+
+    /// A GGUF byte builder for the header cases: typed metadata, then tensor descriptors.
+    private struct GGUFBytes {
+        var data = Data()
+        mutating func u8(_ v: UInt8) { data.append(v) }
+        mutating func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+        mutating func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+        mutating func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+        mutating func str(_ v: String) { u64(UInt64(v.utf8.count)); data.append(contentsOf: v.utf8) }
+        enum V { case u8(UInt8), i8(Int8), u16(UInt16), i16(Int16), u32(UInt32), i32(Int32), f32(Float), bool(Bool),
+                 s(String), u64(UInt64), i64(Int64), f64(Double), ints(UInt32, [UInt64]), strs([String]), floats([Float]) }
+        mutating func kv(_ k: String, _ v: V) {
+            str(k)
+            switch v {
+            case .u8(let x): u32(0); u8(x)
+            case .i8(let x): u32(1); u8(UInt8(bitPattern: x))
+            case .u16(let x): u32(2); u16(x)
+            case .i16(let x): u32(3); u16(UInt16(bitPattern: x))
+            case .u32(let x): u32(4); u32(x)
+            case .i32(let x): u32(5); u32(UInt32(bitPattern: x))
+            case .f32(let x): u32(6); u32(x.bitPattern)
+            case .bool(let x): u32(7); u8(x ? 1 : 0)
+            case .s(let x): u32(8); str(x)
+            case .u64(let x): u32(10); u64(x)
+            case .i64(let x): u32(11); u64(UInt64(bitPattern: x))
+            case .f64(let x): u32(12); u64(x.bitPattern)
+            case .ints(let t, let xs):
+                u32(9); u32(t); u64(UInt64(xs.count))
+                for x in xs {
+                    switch t { case 0, 1, 7: u8(UInt8(truncatingIfNeeded: x)); case 2, 3: u16(UInt16(truncatingIfNeeded: x))
+                    case 4, 5: u32(UInt32(truncatingIfNeeded: x)); default: u64(x) }
+                }
+            case .strs(let xs): u32(9); u32(8); u64(UInt64(xs.count)); for x in xs { str(x) }
+            case .floats(let xs): u32(9); u32(6); u64(UInt64(xs.count)); for x in xs { u32(x.bitPattern) }
+            }
+        }
+        static func file(_ kvs: [(String, V)], tensors: [(String, [UInt64], UInt32, UInt64)] = [], version: UInt32 = 3,
+                         tensorCount: UInt64? = nil, padTo: Int = 0) -> Data {
+            var b = GGUFBytes()
+            b.data.append(contentsOf: Array("GGUF".utf8)); b.u32(version)
+            b.u64(tensorCount ?? UInt64(tensors.count)); b.u64(UInt64(kvs.count))
+            for (k, v) in kvs { b.kv(k, v) }
+            for (name, dims, type, offset) in tensors {
+                b.str(name); b.u32(UInt32(dims.count)); for d in dims { b.u64(d) }; b.u32(type); b.u64(offset)
+            }
+            if b.data.count < padTo { b.data.append(Data(count: padTo - b.data.count)) }
+            return b.data
+        }
+    }
+
+    func testRecordGGUFHeaders() throws {
+        typealias G = GGUFBytes
+        let blocks: [(String, [UInt64], UInt32, UInt64)] = [
+            ("token_embd.weight", [4096, 32000], 12, 0),
+            ("blk.0.attn_q.weight", [4096, 4096], 12, 1 << 24),
+            ("blk.0.ffn_up_exps.weight", [4096, 1408, 64], 14, 1 << 25),
+            ("blk.0.ffn_down_exps.scale", [64], 0, 3 << 24),
+            ("blk.1.attn_q.weight", [4096, 4096], 30, 1 << 26),
+            ("blk.1.ffn_gate_exps.weight", [4096, 1408, 64], 45, 5 << 24),
+            ("blk.40.nextn.eh_proj.weight", [8192, 4096], 8, 6 << 24),
+            ("per_layer_token_embd.weight", [8960, 262144], 1, 7 << 24),
+        ]
+        let files: [(String, Data, UInt64)] = [
+            ("scalars", G.file([("general.architecture", .s("qwen35moe")), ("general.name", .s("Qwen3.5 35B A3B")),
+                                ("qwen35moe.block_count", .u32(40)), ("qwen35moe.context_length", .u64(262144)),
+                                ("qwen35moe.expert_count", .u16(256)), ("qwen35moe.expert_used_count", .u8(8)),
+                                ("qwen35moe.rope.freq_base", .f32(1e6)), ("general.file_type", .u32(18)),
+                                ("neg.i8", .i8(-3)), ("pos.i8", .i8(5)), ("neg.i16", .i16(-300)), ("neg.i32", .i32(-1)),
+                                ("pos.i64", .i64(77)), ("neg.i64", .i64(-77)), ("f64", .f64(0.5)), ("flag", .bool(true)),
+                                ("general.alignment", .u32(64))], tensorCount: 4 * 40), 0),
+            ("per-layer-heads", G.file([("general.architecture", .s("gemma4")), ("gemma4.block_count", .u32(6)),
+                                        ("gemma4.attention.head_count", .ints(5, [8, 8, 16, 8, 8, 16])),
+                                        ("gemma4.attention.head_count_kv", .ints(4, [2, 2, 4, 2, 2, 4])),
+                                        ("gemma4.attention.sliding_window_pattern", .ints(7, [1, 1, 0, 1, 1, 0])),
+                                        ("gemma4.rope.scales", .floats([1, 2, 3])), ("gemma4.long", .ints(4, Array(repeating: 1, count: 5000))),
+                                        ("gemma4.wide", .ints(10, [1, UInt64(1) << 40]))]), 0),
+            ("tokenizer-first", G.file([("general.architecture", .s("llama")), ("llama.block_count", .u32(32)),
+                                        ("tokenizer.ggml.tokens", .strs(["a", "b", "general.fake"])),
+                                        ("tokenizer.ggml.model", .s("gpt2")), ("general.file_type", .u32(15)),
+                                        ("general.url", .s("https://example.org/m")), ("general.quantized_by", .s("someone")),
+                                        ("general.repo_url", .s("https://huggingface.co/a/b"))]), 0),
+            ("deepseek-no-experts-key", G.file([("general.architecture", .s("DeepSeek2")), ("deepseek2.block_count", .u32(61))]), 0),
+            ("zero-experts", G.file([("general.architecture", .s("deepseek2")), ("deepseek2.expert_count", .u32(0))]), 0),
+            ("unknown-filetype", G.file([("general.file_type", .u32(99)), ("x.block_count", .u32(0))]), 0),
+            ("tensors", G.file([("general.architecture", .s("qwen35moe")), ("qwen35moe.block_count", .u32(2)),
+                                ("general.alignment", .u32(32))], tensors: blocks), (7 << 24) + (5 << 30)),
+            ("tensors-default-align", G.file([("general.architecture", .s("llama"))], tensors: Array(blocks.prefix(3))), 1 << 26),
+            ("version-1", G.file([("a", .u32(1))], version: 1), 0),
+            ("bad-magic", Data("GGML".utf8) + Data(count: 28), 0),
+            ("truncated", G.file([("general.architecture", .s("llama")), ("llama.block_count", .u32(32))]).prefix(40), 0),
+            ("empty", Data(), 0),
+        ]
+        let keys = ["general.architecture", "general.name", "general.url", "general.repo_url", "general.quantized_by",
+                    "tokenizer.ggml.model", "general.source.url"]
+        let suffixes = ["block_count", "context_length", "expert_count", "expert_used_count", "attention.head_count",
+                        "attention.head_count_kv", "neg.i8", "pos.i8", "neg.i16", "neg.i32", "pos.i64", "neg.i64",
+                        "flag", "general.alignment", "wide", "long", "qwen35moe.context_length"]
+        var cases: [(String, Any, Any)] = []
+        for (name, data, fileSize) in files {
+            let input: [String: Any] = ["name": name, "base64": data.base64EncodedString(), "fileSize": fileSize]
+            if let m = GGUFMetadataCache.parse(from: data) {
+                var out: [String: Any] = [:]
+                out["strings"] = Dictionary(uniqueKeysWithValues: keys.compactMap { k in m.string(for: k).map { (k, $0) } })
+                out["uint32"] = Dictionary(uniqueKeysWithValues: suffixes.compactMap { k in m.uint32(forSuffix: k).map { (k, Int($0)) } })
+                out["uint32Max"] = Dictionary(uniqueKeysWithValues: suffixes.compactMap { k in m.uint32Max(forSuffix: k).map { (k, Int($0)) } })
+                out["tensorCount"] = m.tensorCount.map { Int($0) } as Any? ?? NSNull()
+                out["holdsWholeLayers"] = m.holdsWholeLayers
+                out["fileTypeLabel"] = m.fileTypeLabel as Any? ?? NSNull()
+                out["trainedContext"] = m.trainedContext as Any? ?? NSNull()
+                out["isMoE"] = m.isMoE
+                cases.append(("GGUFMetadataCache.parse", input, out))
+            } else {
+                cases.append(("GGUFMetadataCache.parse", input, NSNull()))
+            }
+            let split = GGUFMetadataCache.weightSplit(from: data, fileSize: fileSize)
+            cases.append(("GGUFMetadataCache.weightSplit", input,
+                          split.map { ["expertBytes": Int($0.expertBytes), "lazyBytes": Int($0.lazyBytes)] } as Any? ?? NSNull()))
+            let url = fixtures.appendingPathComponent("hdr-\(name).gguf")
+            try data.write(to: url)
+            let f = GGUFMetadataCache.tensorFlags(at: url.path)
+            cases.append(("GGUFMetadataCache.tensorFlags", input, [
+                "hasNextNTensor": f.hasNextNTensor, "hasTurboQuantTensor": f.hasTurboQuantTensor,
+                "hasBF16Tensor": f.hasBF16Tensor, "hasExpertScaleTensor": f.hasExpertScaleTensor,
+                "expertBytesPerLayer": Int(f.expertBytesPerLayer), "otherBytesPerLayer": Int(f.otherBytesPerLayer),
+            ]))
+            cases.append(("GGUFMetadataCache.hasNextNTensor", input, GGUFMetadataCache.hasNextNTensor(at: url.path)))
+        }
+        try write("gguf-headers", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
     func testRecordEngineLaunch() throws {
         let dense = try gguf("Dense-8B-Q4_K_M.gguf", [("llama.block_count", 36), ("llama.attention.head_count", 32)])
         let moe = try gguf("Moe-35B-A3B-Q6_K.gguf", [("qwen35moe.block_count", 40), ("qwen35moe.expert_count", 256),
@@ -254,6 +516,26 @@ final class BehaviourRecorderTests: XCTestCase {
     }
 
     // MARK: - family 13: image engine pure rules
+
+    /// The whole image catalog as data: v0.3 embeds this file as its catalog, so nothing is retyped.
+    func testRecordImageCatalog() throws {
+        func kind(_ k: ImageGenComponent.Kind) -> String { "\(k)" }
+        let models: [[String: Any]] = ImageGenCatalog.models.map { m in
+            [
+                "name": m.name, "detail": m.detail, "defaultSteps": m.defaultSteps, "cfgScale": m.cfgScale,
+                "minVRAMGB": m.minVRAMGB, "recommendable": m.recommendable, "maxLongEdge": m.maxLongEdge,
+                "displayMaxLongEdge": m.displayMaxLongEdge, "nativeLongEdge": m.nativeLongEdge,
+                "trainedSquareOnly": m.trainedSquareOnly, "attnVRAMSq": m.attnVRAMSq, "halfPartials": m.halfPartials,
+                "maxReferenceImages": m.maxReferenceImages, "referenceResolution": m.referenceResolution,
+                "extraArgs": m.extraArgs, "largeVAETile": m.largeVAETile as Any? ?? NSNull(), "sigmas": m.sigmas,
+                "components": m.components.map { c in
+                    ["kind": kind(c.kind), "urlString": c.urlString, "fileName": c.fileName, "sizeGB": c.sizeGB,
+                     "formerFileNames": c.formerFileNames] as [String: Any]
+                },
+            ]
+        }
+        try write("image-catalog", [(fn: "ImageGenCatalog.models", input: NSNull(), output: models)])
+    }
 
     func testRecordImageRules() throws {
         var cases: [(String, Any, Any)] = []

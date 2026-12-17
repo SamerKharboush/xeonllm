@@ -7,7 +7,9 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use xl_core::{model_name, subtitles};
+use xl_core::settings::{self, Store, Value as SValue};
+use xl_core::hardware::{self, estimator, GpuDevice, HardwareInfo, MemoryEstimate, ModelSpec};
+use xl_core::{gguf, images, launch, model_name, subtitles};
 
 struct Case {
     line: usize,
@@ -43,7 +45,12 @@ fn same(a: &Value, b: &Value) -> bool {
 
 /// Runs every case of a family through `run`; a function the port does not cover yet fails the test.
 fn replay(family: &str, run: impl Fn(&str, &Value) -> Option<Value>) {
-    let cases = load(family);
+    replay_only(family, |_| true, run)
+}
+
+/// Replays the cases whose function `keep` accepts; a family ported in steps names the functions done so far.
+fn replay_only(family: &str, keep: impl Fn(&str) -> bool, run: impl Fn(&str, &Value) -> Option<Value>) {
+    let cases: Vec<_> = load(family).into_iter().filter(|c| keep(&c.func)).collect();
     assert!(!cases.is_empty(), "{family}: no cases");
     let mut per_fn: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures = Vec::new();
@@ -106,5 +113,184 @@ fn model_titles_match_the_swift_app() {
             "title": m.title, "quant": m.quant, "badges": m.badges, "display": m.display(),
             "paramsB": m.params_b(), "family": m.family(),
         }))
+    });
+}
+
+/// Rebuilds the store the recorder filled: the first 24 resettable keys in sorted order, a Bool, Int, String
+/// and Double in turn, plus a key that is not a setting.
+fn recorder_store(keys: &[String]) -> Store {
+    let mut d = Store::new();
+    for (i, k) in keys.iter().enumerate() {
+        let v = match i % 4 {
+            0 => SValue::Bool(i % 3 == 0),
+            1 => SValue::Int(i as i64 * 7),
+            2 => SValue::String(format!("value-{i}")),
+            _ => SValue::Double(i as f64 / 4.0),
+        };
+        d.set(k, v);
+    }
+    d.set("dev.xeonllm.recorder.unknown", SValue::String("not exported".into()));
+    d
+}
+
+#[test]
+fn settings_archive_matches_the_swift_app() {
+    let cases = load("settings-archive");
+    let keys: Vec<String> =
+        serde_json::from_value(cases.iter().find(|c| c.func == "SettingsArchive.exportData").unwrap().input["keys"].clone()).unwrap();
+    let store = recorder_store(&keys);
+    replay("settings-archive", |func, input| {
+        Some(match (func, input.as_str()) {
+            ("SettingsArchive.exportData", _) => settings::export_json(&store, "$TIME"),
+            ("SettingsArchive.importData", None) => {
+                let mut back = Store::new();
+                let n = settings::import_data(&settings::export_data(&store, "t"), &mut back).unwrap();
+                let values: serde_json::Map<String, Value> =
+                    keys.iter().filter_map(|k| back.get(k).map(|v| (k.clone(), json!(v.describe())))).collect();
+                json!({"count": n, "values": values})
+            }
+            ("SettingsArchive.importData", Some(bad)) => match settings::import_data(bad.as_bytes(), &mut Store::new()) {
+                Ok(n) => json!({"count": n}),
+                Err(e) => json!({
+                    "error": if e == settings::ArchiveError::Unreadable { "NSError" } else { "SettingsArchiveError" },
+                    "message": e.message(),
+                }),
+            },
+            _ => return None,
+        })
+    });
+}
+
+#[test]
+fn image_rules_match_the_swift_app() {
+    replay("image-rules", |func, input| {
+        let model = || images::catalog::model(input["model"].as_str().or(input.as_str()).unwrap()).expect("catalog model");
+        Some(match func {
+            "ImageGenerator.splitBackendSpec" => json!(images::split_backend_spec(input.as_str())),
+            "ImageGPUGuard.allowsImage" => json!(images::guard::allows_image(
+                input["model"].as_str().unwrap(),
+                input["w"].as_i64().unwrap(),
+                input["h"].as_i64().unwrap(),
+                input["discrete"].as_bool().unwrap()
+            )),
+            "ImageGenModel.steps" => json!(model().steps(input["requested"].as_i64().unwrap())),
+            "ImageGenModel.residentGB" => json!(model().resident_gb()),
+            _ => return None,
+        })
+    });
+}
+
+/// The launch helpers that need no hardware; `arguments` and `environment` replay once the settings model is ported.
+#[test]
+fn launch_helpers_match_the_swift_app() {
+    let ported = |f: &str| !matches!(f, "ServerSettings.arguments" | "ServerSettings.environment");
+    replay_only("engine-launch", ported, |func, input| {
+        Some(match func {
+            "ServerSettings.loadMode" => json!(launch::load_mode(input["noMmap"].as_bool().unwrap(), input["mlock"].as_bool().unwrap())),
+            "ServerSettings.gpuList(fromCSV:)" => json!(launch::gpu_list(input.as_str())),
+            "ServerSettings.contextLabel" => json!(launch::context_label(input.as_i64().unwrap())),
+            _ => return None,
+        })
+    });
+}
+
+/// Each case's header bytes are in its input; the path-based readers run on a copy written to a temporary file.
+#[test]
+fn gguf_headers_match_the_swift_app() {
+    let dir = std::env::temp_dir().join(format!("xl-core-gguf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    replay("gguf-headers", |func, input| {
+        let bytes = settings::base64_decode(input["base64"].as_str().unwrap()).unwrap();
+        let path = dir.join(format!("{}.gguf", input["name"].as_str().unwrap()));
+        std::fs::write(&path, &bytes).unwrap();
+        Some(match func {
+            "GGUFMetadataCache.parse" => match gguf::parse(&bytes) {
+                None => Value::Null,
+                Some(m) => {
+                    let keys = ["general.architecture", "general.name", "general.url", "general.repo_url", "general.quantized_by",
+                        "tokenizer.ggml.model", "general.source.url"];
+                    let suffixes = ["block_count", "context_length", "expert_count", "expert_used_count", "attention.head_count",
+                        "attention.head_count_kv", "neg.i8", "pos.i8", "neg.i16", "neg.i32", "pos.i64", "neg.i64",
+                        "flag", "general.alignment", "wide", "long", "qwen35moe.context_length"];
+                    let strings: serde_json::Map<_, _> = keys.iter().filter_map(|k| m.string(k).map(|v| (k.to_string(), json!(v)))).collect();
+                    let u32s: serde_json::Map<_, _> = suffixes.iter().filter_map(|k| m.uint32(k).map(|v| (k.to_string(), json!(v)))).collect();
+                    let maxes: serde_json::Map<_, _> = suffixes.iter().filter_map(|k| m.uint32_max(k).map(|v| (k.to_string(), json!(v)))).collect();
+                    json!({"strings": strings, "uint32": u32s, "uint32Max": maxes, "tensorCount": m.tensor_count(),
+                        "holdsWholeLayers": m.holds_whole_layers(), "fileTypeLabel": m.file_type_label(),
+                        "trainedContext": m.trained_context(), "isMoE": m.is_moe()})
+                }
+            },
+            "GGUFMetadataCache.weightSplit" => match gguf::weight_split_from(&bytes, input["fileSize"].as_u64().unwrap()) {
+                None => Value::Null,
+                Some(s) => json!({"expertBytes": s.expert_bytes, "lazyBytes": s.lazy_bytes}),
+            },
+            "GGUFMetadataCache.tensorFlags" => {
+                let f = gguf::tensor_flags(&path);
+                json!({"hasNextNTensor": f.has_next_n_tensor, "hasTurboQuantTensor": f.has_turbo_quant_tensor,
+                    "hasBF16Tensor": f.has_bf16_tensor, "hasExpertScaleTensor": f.has_expert_scale_tensor,
+                    "expertBytesPerLayer": f.expert_bytes_per_layer, "otherBytesPerLayer": f.other_bytes_per_layer})
+            }
+            "GGUFMetadataCache.hasNextNTensor" => json!(gguf::has_next_n_tensor(&path)),
+            _ => return None,
+        })
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn estimate_json(e: &MemoryEstimate) -> Value {
+    json!({"vramGB": e.vram_gb, "ramGB": e.ram_gb, "suggestedNcmoe": e.suggested_ncmoe, "level": e.level as i64,
+        "expectedSpeed": e.expected_speed, "placement": e.placement.raw()})
+}
+
+/// The machines and model specs are the recorder's own, read from the recording.
+#[test]
+fn hardware_estimates_match_the_swift_app() {
+    let cases = load("hardware-estimates");
+    let output = |f: &str| cases.iter().find(|c| c.func == f).unwrap().output.as_array().unwrap().clone();
+    let machines: BTreeMap<String, HardwareInfo> =
+        output("recorder.machines").into_iter().map(|m| (m["name"].as_str().unwrap().to_owned(), serde_json::from_value(m["hw"].clone()).unwrap())).collect();
+    let specs: BTreeMap<String, ModelSpec> =
+        output("recorder.specs").into_iter().map(|m| (m["name"].as_str().unwrap().to_owned(), serde_json::from_value(m["spec"].clone()).unwrap())).collect();
+    let gpu = |name: &str| GpuDevice::new(0, name, 8192);
+    replay("hardware-estimates", |func, input| {
+        let hw = || &machines[input["machine"].as_str().or(input.as_str()).unwrap()];
+        let spec = || &specs[input["spec"].as_str().or(input.as_str()).unwrap()];
+        let i = |k: &str| input[k].as_i64().unwrap();
+        let f = |k: &str| input[k].as_f64().unwrap();
+        Some(match func {
+            "recorder.machines" | "recorder.specs" => cases.iter().find(|c| c.func == func).unwrap().output.clone(),
+            "HardwareInfo.summary" => {
+                let hw = hw();
+                let eligible = hw.split_eligible_gpus();
+                json!({
+                    "cpuShortName": hw.cpu_short_name(), "vramGB": hw.vram_gb(), "combinedVramGB": hw.combined_vram_gb(),
+                    "bestGPU": hw.best_gpu().map(|g| g.index), "splitEligible": eligible.iter().map(|g| g.index).collect::<Vec<_>>(),
+                    "peerGroups": hw.peer_groups().iter().map(|g| g.iter().map(|d| d.index).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                    "modelGroups": hardware::model_groups(&hw.gpus).iter().map(|g| json!({"name": g.name, "cards": g.cards, "gpus": g.gpus, "vramGB": g.vram_gb})).collect::<Vec<_>>(),
+                    "topology": hardware::peer_topology::groups(&hw.gpus).iter().map(|(l, ix)| json!({"label": l, "indices": ix})).collect::<Vec<_>>(),
+                    "bandwidth": estimator::bandwidth_gbs(hw.best_gpu()), "decodeEfficiency": estimator::decode_efficiency(hw.best_gpu()),
+                    "usableOne": estimator::usable_vram(hw, false, 1),
+                    "usableSplit": estimator::usable_vram(hw, true, eligible.len() as i64),
+                })
+            }
+            "Estimator.estimate" => estimate_json(&estimator::estimate(spec(), hw(), i("ctx"), f("kvScale"),
+                input["multiGPU"].as_bool().unwrap(), input["tensorSplit"].as_bool().unwrap(), None)),
+            "Estimator.estimate(ncmoeOverride)" => estimate_json(&estimator::estimate(spec(), hw(), 16384, 1.0, false, false, Some(i("ncmoe")))),
+            "Estimator.prefersHostPlacement" => json!(estimator::prefers_host_placement(spec(), hw(), i("ctx"), 1.0, None)),
+            "Estimator.tensorSplitScratchGB" => json!(estimator::tensor_split_scratch_gb(spec(), i("devices"))),
+            "Estimator.cardFitCtx" => json!(estimator::card_fit_ctx(spec(), i("perCardVramMB"), i("devices"), i("requested"), f("kvScale"))),
+            "ModelSpec.weightsGB" => json!(spec().weights_gb()),
+            "Estimator.kvTypeScale" => json!(estimator::kv_type_scale(input.as_str().unwrap())),
+            "Estimator.bandwidthGBs" => json!(estimator::bandwidth_gbs(Some(&gpu(input.as_str().unwrap())))),
+            "Estimator.decodeEfficiency" => json!(estimator::decode_efficiency(Some(&gpu(input.as_str().unwrap())))),
+            "DflashMemoryPlanner.plan" => {
+                let p = hardware::dflash_plan(f("vramGB"), f("reserveGB"), f("baseFileGB"), i("baseLayers"), i("ncmoe"), i("ctx"),
+                    f("mainKVScale"), f("draftFileGB"), i("draftLayers"), f("draftKVBytesPerToken"));
+                json!({"gpuLayers": p.gpu_layers,
+                    "estimatedVRAMGB": if p.estimated_vram_gb.is_finite() { json!(p.estimated_vram_gb) } else { json!("inf") },
+                    "budgetGB": p.budget_gb})
+            }
+            _ => return None,
+        })
     });
 }
