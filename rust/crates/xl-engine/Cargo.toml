@@ -1,0 +1,14 @@
+[package]
+name = "xl-engine"
+description = "The engine as the app sees it: launch and supervise the process, talk HTTP to it, read its chat stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+xl-core = { path = "../xl-core" }
+regex.workspace = true
+libc = "0.2"
