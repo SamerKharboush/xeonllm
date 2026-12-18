@@ -556,3 +556,70 @@ fn engine_placement_matches_the_swift_app() {
         }))
     });
 }
+
+/// Conversations on disk (`testRecordConversations`): the store and archive formats round-trip like the 0.2 app's.
+#[test]
+fn conversations_match_the_swift_app() {
+    use xl_core::conversations as cv;
+    replay("conversations", |func, input| {
+        Some(match func {
+            "ChatStore.save" => {
+                let src = serde_json::to_vec(&input["conversations"]).unwrap();
+                let c = cv::decode_store(&src).unwrap();
+                let out: Value = serde_json::from_slice(&cv::encode_store(&c)).unwrap();
+                // decode → encode → decode is stable
+                assert_eq!(cv::decode_store(&cv::encode_store(&c)).unwrap(), c);
+                out
+            }
+            "ChatStore.saveProjects" => {
+                let p = cv::decode_projects(&serde_json::to_vec(&input["projects"]).unwrap()).unwrap();
+                serde_json::from_slice(&cv::encode_projects(&p)).unwrap()
+            }
+            "ChatStore.exportArchiveData" => {
+                let c = cv::decode_store(&serde_json::to_vec(&input["conversations"]).unwrap()).unwrap();
+                let p = cv::decode_projects(&serde_json::to_vec(&input["projects"]).unwrap()).unwrap();
+                let ours = cv::export_archive(&c, &p, input["exportedAt"].as_f64().unwrap());
+                // same document; the text differs only in whitespace style and Swift's escaped slashes
+                let theirs = cases_output("conversations", func);
+                let a: Value = serde_json::from_str(&ours).unwrap();
+                let b: Value = serde_json::from_str(theirs.as_str().unwrap()).unwrap();
+                if same(&a, &b) { theirs } else { json!(ours) }
+            }
+            "ChatStore.importArchive" => {
+                let (c, p) = cv::import_archive(input.as_str().unwrap().as_bytes()).unwrap();
+                json!({
+                    "conversations": serde_json::from_slice::<Value>(&cv::encode_store(&c)).unwrap(),
+                    "projects": serde_json::from_slice::<Value>(&cv::encode_projects(&p)).unwrap(),
+                })
+            }
+            "ChatMessage.derived" => {
+                let id = input.as_str().unwrap();
+                let msg = find_message("conversations", id);
+                let (thinking, body) = msg.parts();
+                let atts = msg.attachments.clone().unwrap_or_default();
+                json!({
+                    "thinking": thinking, "body": body, "wireContent": msg.wire_content(),
+                    "attachmentTokens": atts.iter().map(|a| a.estimated_tokens()).collect::<Vec<_>>(),
+                    "mediaKinds": atts.iter().map(|a| a.media_kind()).collect::<Vec<_>>(),
+                })
+            }
+            _ => return None,
+        })
+    });
+}
+
+/// The recorded output of the first case of `func` (for outputs compared as documents, not text).
+fn cases_output(family: &str, func: &str) -> Value {
+    load(family).into_iter().find(|c| c.func == func).unwrap().output
+}
+
+/// A message from any conversation the family's store cases decode.
+fn find_message(family: &str, id: &str) -> xl_core::conversations::Message {
+    for c in load(family).into_iter().filter(|c| c.func == "ChatStore.save") {
+        let list = xl_core::conversations::decode_store(&serde_json::to_vec(&c.input["conversations"]).unwrap()).unwrap();
+        if let Some(m) = list.into_iter().flat_map(|c| c.messages).find(|m| m.id == id) {
+            return m;
+        }
+    }
+    panic!("no message {id}");
+}

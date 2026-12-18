@@ -846,6 +846,101 @@ final class BehaviourRecorderTests: XCTestCase {
         try write("engine-placement", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
     }
 
+    // MARK: - family 6: conversations on disk
+
+    /// A conversations.json as the 0.2 app writes it (JSONEncoder defaults: dates as seconds since 2001), with every
+    /// optional field the model knows, nested tool calls, branches, an archived block, a draft and a project.
+    static let conversationsFixture = #"""
+    [{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","title":"Rust rewrite","created":787708800.5,"updated":787712400.25,
+      "summary":"Talked about the port.","summarizedCount":2,"pinned":true,"projectID":"11111111-2222-3333-4444-555555555555",
+      "systemPrompt":"Be brief.","workingDirectory":"/Users/test/work","contextUsed":1234,"contextUsedAt":4,
+      "kept":["line kept"],"enabledToolNames":["sympy_solve"],
+      "archived":[{"id":"AAAAAAAA-0000-0000-0000-000000000001","from":0,"to":2,"note":"old context","date":787709000}],
+      "draft":{"text":"half typed","attachments":[],"imageURIs":["data:image/png;base64,iVBORw0K"]},
+      "activeBranchID":"BBBBBBBB-0000-0000-0000-000000000002",
+      "branches":[{"id":"BBBBBBBB-0000-0000-0000-000000000001","name":"Branch 1","created":787709100,
+                   "messages":[{"id":"CCCCCCCC-0000-0000-0000-000000000001","role":"user","content":"First try","date":787709101}]},
+                  {"id":"BBBBBBBB-0000-0000-0000-000000000002","name":"Branch 2","created":787709200,
+                   "messages":[{"id":"CCCCCCCC-0000-0000-0000-000000000002","role":"user","content":"Second try","date":787709201}]}],
+      "messages":[
+        {"id":"CCCCCCCC-0000-0000-0000-000000000002","role":"user","content":"Second try","date":787709201,
+         "attachments":[{"id":"DDDDDDDD-0000-0000-0000-000000000001","name":"notes.md","content":"# Notes\nhello","byteCount":13,
+                         "digest":"abc"},
+                        {"id":"DDDDDDDD-0000-0000-0000-000000000002","name":"clip.wav","content":"","mimeType":"audio/wav",
+                         "dataURI":"data:audio/wav;base64,UklGRg==","byteCount":8,"durationSeconds":1.5}],
+         "imageURIs":["data:image/jpeg;base64,/9j/4AAQ"]},
+        {"id":"CCCCCCCC-0000-0000-0000-000000000003","role":"assistant","content":"<think>Plan it.</think>\n\nHere is the plan.",
+         "date":787709260.75,"genSpeed":59.6,"mtpAccept":0.71,"model":"Qwen3-8B-Q4_K_M",
+         "timings":{"cachedTokens":10,"promptTokens":50,"promptMilliseconds":120.5,"generatedTokens":163,
+                    "generationMilliseconds":2734.5,"timeToFirstTokenMilliseconds":626},
+         "toolCalls":[{"id":"EEEEEEEE-0000-0000-0000-000000000001","serverID":"call_1","name":"sympy_solve",
+                       "arguments":"{\"eq\":\"x^2-4\"}","result":"[-2, 2]","state":"completed","accepted":true,
+                       "startedAt":787709250,"finishedAt":787709251.5,"summary":"solved"}],
+         "interim":"Let me compute.","kept":"x = ±2","rawOutput":"raw"},
+        {"id":"CCCCCCCC-0000-0000-0000-000000000004","role":"assistant","content":"<think>unfinished","date":787709300}
+      ]},
+     {"id":"7F9619FF-8B86-D011-B42D-00C04FC964FF","title":"Empty","messages":[],"created":787700000,"updated":787700000}]
+    """#
+
+    /// The oldest layout still on disks: no optional fields at all.
+    static let legacyConversations = #"""
+    [{"id":"8F9619FF-8B86-D011-B42D-00C04FC964FF","title":"Old","created":700000000,"updated":700000001,
+      "messages":[{"id":"CCCCCCCC-0000-0000-0000-0000000000AA","role":"user","content":"hi","date":700000000},
+                  {"id":"CCCCCCCC-0000-0000-0000-0000000000AB","role":"assistant","content":"hello","date":700000001}]}]
+    """#
+
+    static let projectsFixture = #"""
+    [{"id":"11111111-2222-3333-4444-555555555555","name":"v0.3","systemPrompt":"Port faithfully.","workingDirectory":"/w",
+      "pinned":true,"collapsed":false,"created":787700000}]
+    """#
+
+    func testRecordConversations() throws {
+        var cases: [(String, Any, Any)] = []
+        func json(_ data: Data) throws -> Any { try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) }
+        let plain = JSONDecoder()
+        let conversations = try plain.decode([Conversation].self, from: Data(Self.conversationsFixture.utf8))
+        let projects = try plain.decode([ChatProject].self, from: Data(Self.projectsFixture.utf8))
+        let legacy = try plain.decode([Conversation].self, from: Data(Self.legacyConversations.utf8))
+
+        // conversations.json / projects.json as the store writes them
+        cases.append(("ChatStore.save", ["conversations": try json(Data(Self.conversationsFixture.utf8))],
+                      try json(JSONEncoder().encode(conversations))))
+        cases.append(("ChatStore.saveProjects", ["projects": try json(Data(Self.projectsFixture.utf8))],
+                      try json(JSONEncoder().encode(projects))))
+        cases.append(("ChatStore.save", ["conversations": try json(Data(Self.legacyConversations.utf8))],
+                      try json(JSONEncoder().encode(legacy))))
+
+        // the export archive: pretty, sorted, ISO-8601 dates (exportArchiveData)
+        let iso = JSONEncoder()
+        iso.outputFormatting = [.prettyPrinted, .sortedKeys]
+        iso.dateEncodingStrategy = .iso8601
+        var archive = ChatArchive(conversations: conversations, projects: projects)
+        archive.exportedAt = Date(timeIntervalSinceReferenceDate: 787720000)
+        let archiveData = try iso.encode(archive)
+        cases.append(("ChatStore.exportArchiveData", ["conversations": try json(Data(Self.conversationsFixture.utf8)),
+                                                       "projects": try json(Data(Self.projectsFixture.utf8)),
+                                                       "exportedAt": 787720000],
+                      String(decoding: archiveData, as: UTF8.self)))
+        // and back: an archive decodes to the same store
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let back = try isoDecoder.decode(ChatArchive.self, from: archiveData)
+        cases.append(("ChatStore.importArchive", String(decoding: archiveData, as: UTF8.self),
+                      ["conversations": try json(JSONEncoder().encode(back.conversations)),
+                       "projects": try json(JSONEncoder().encode(back.projects))]))
+
+        // what the chat derives from a stored message
+        for m in conversations[0].messages + legacy[0].messages {
+            let parts = m.parts
+            cases.append(("ChatMessage.derived", m.id.uuidString, [
+                "thinking": parts.thinking as Any? ?? NSNull(), "body": parts.body, "wireContent": m.wireContent,
+                "attachmentTokens": (m.attachments ?? []).map(\.estimatedTokens),
+                "mediaKinds": (m.attachments ?? []).map { $0.mediaKind as Any? ?? NSNull() },
+            ] as [String: Any]))
+        }
+        try write("conversations", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
     // MARK: - family 13: image engine pure rules
 
     /// The whole image catalog as data: v0.3 embeds this file as its catalog, so nothing is retyped.
