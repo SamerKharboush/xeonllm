@@ -1,0 +1,17 @@
+[package]
+name = "xl-gui"
+description = "XeonLLM v0.3 desktop app (the only crate that depends on iced)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "xeonllm"
+path = "src/main.rs"
+
+[dependencies]
+xl-core = { path = "../xl-core" }
+xl-engine = { path = "../xl-engine" }
+# CPU renderer only (ticket 15): no wgpu command buffers or VRAM on the display card.
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "fira-sans"] }
