@@ -107,7 +107,11 @@ pub fn stream_chat(
         o.insert("stream".into(), Value::Bool(true));
     }
     let bytes = serde_json::to_vec(&body).expect("serialisable");
-    let request = Request::post_json("/v1/chat/completions", &bytes).bearer(req.api_key.as_deref());
+    let mut request = Request::post_json("/v1/chat/completions", &bytes).bearer(req.api_key.as_deref());
+    // the engine files a keyed stream under this, for stop and resume (ChatNative)
+    if let Some(id) = &req.identity {
+        request.headers.push(("X-Conversation-Id", id.clone()));
+    }
     let timeouts = Timeouts { connect: Duration::from_secs(3), read: req.idle_timeout };
     let started = Instant::now();
     let mut response = http::send(req.port, &request, timeouts).map_err(ChatError::Connect)?;
@@ -232,6 +236,16 @@ mod tests {
         assert!(acc.timings.unwrap().time_to_first_token_milliseconds.is_some());
         let req = &server.join().unwrap()[0];
         assert!(req.contains(r#""stream":true"#));
+        assert!(!req.contains("X-Conversation-Id"));
+    }
+
+    #[test]
+    fn sends_the_stream_identity() {
+        let (port, server) = serve(vec![sse(&["data: [DONE]"])]);
+        let mut r = request(port);
+        r.identity = Some("conv::model".into());
+        stream_chat(&r, &Cancel::new(), |_, _| {}).unwrap();
+        assert!(server.join().unwrap()[0].contains("X-Conversation-Id: conv::model\r\n"));
     }
 
     #[test]

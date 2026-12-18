@@ -11,6 +11,7 @@
 pub mod app_settings;
 pub mod bench;
 pub mod catalog;
+pub mod chat;
 pub mod detect;
 pub mod gguf;
 pub mod gpu_arch;

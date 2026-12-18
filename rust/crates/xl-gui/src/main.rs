@@ -9,13 +9,16 @@
 
 mod launch;
 
-use iced::futures::channel::oneshot;
-use iced::widget::{button, checkbox, column, container, horizontal_space, row, scrollable, text};
+use iced::futures::channel::{mpsc, oneshot};
+use iced::widget::{button, checkbox, column, container, horizontal_space, row, scrollable, text, text_input};
 use iced::{Element, Length, Task};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use xl_core::app_settings::AppSettings;
+use xl_core::chat::{Conversation, Role, Sampling};
+use xl_engine::client::{self, Cancel, ChatError, ChatRequest, Outcome};
+use xl_engine::stream;
 use xl_core::hardware::HardwareInfo;
 use xl_core::models::{self, LocalModel, Verdict};
 use xl_core::session::{Effect, Event, Session, State};
@@ -43,6 +46,19 @@ struct App {
     status: String,
     engine: Slot,
     note: Option<String>,
+    chat: Conversation,
+    draft: String,
+    cancel: Option<Cancel>,
+    last_rate: Option<String>,
+}
+
+/// How often a streaming answer repaints: deltas in between are merged (tiny-skia repaints on the CPU).
+const REPAINT_EVERY: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone)]
+enum ChatUpdate {
+    Delta { visible: String, reasoning: String },
+    Done { error: Option<String>, cut: bool, rate: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +70,10 @@ enum Message {
     Stop,
     Session(SessionEvent),
     Watch(Option<Option<i32>>),
+    Draft(String),
+    Send,
+    StopAnswer,
+    Chat(usize, ChatUpdate),
 }
 
 /// Session events that carry no launch spec (those are built here, not sent through messages).
@@ -84,6 +104,10 @@ impl App {
             status: "Reading this Mac…".into(),
             engine: Arc::new(Mutex::new(None)),
             note,
+            chat: Conversation::with_id(&conversation_id()),
+            draft: String::new(),
+            cancel: None,
+            last_rate: None,
         };
         let task = Task::perform(blocking(move || (xl_core::detect::detect(), models::scan(&dirs))), |(hw, m)| Message::Detected(hw, m));
         (app, task)
@@ -219,7 +243,73 @@ impl App {
                 _ => Task::none(),
             },
             Message::Watch(Some(code)) => self.drive(Event::Exited(code)),
+            Message::Draft(t) => {
+                self.draft = t;
+                Task::none()
+            }
+            Message::Send => self.send(),
+            Message::StopAnswer => {
+                if let Some(c) = self.cancel.take() {
+                    c.cancel();
+                    let (port, identity) = (self.settings.port, stream::stream_identity(&self.chat.id, None));
+                    return Task::perform(blocking(move || client::stop_stream(port, &identity, None).ok()), |_| Message::Draft(String::new()))
+                        .discard();
+                }
+                Task::none()
+            }
+            Message::Chat(answer, ChatUpdate::Delta { visible, reasoning }) => {
+                self.chat.update_answer(answer, &visible, &reasoning);
+                Task::none()
+            }
+            Message::Chat(answer, ChatUpdate::Done { error, cut, rate }) => {
+                self.chat.finish_answer(answer, error, cut);
+                self.cancel = None;
+                self.last_rate = rate;
+                Task::none()
+            }
         }
+    }
+
+    fn send(&mut self) -> Task<Message> {
+        if !matches!(self.session.state, State::Ready { .. }) {
+            return Task::none();
+        }
+        let Some(answer) = self.chat.ask(&self.draft) else { return Task::none() };
+        self.draft.clear();
+        let req = ChatRequest {
+            port: self.settings.port,
+            api_key: None,
+            body: self.chat.request(answer, &Sampling::default()),
+            identity: Some(stream::stream_identity(&self.chat.id, None)),
+            // a long prompt keeps the engine silent while it reads
+            idle_timeout: Duration::from_secs(600),
+        };
+        let cancel = Cancel::new();
+        self.cancel = Some(cancel.clone());
+        let (tx, rx) = mpsc::unbounded();
+        std::thread::spawn(move || {
+            let mut last = Instant::now() - REPAINT_EVERY;
+            let result = client::stream_chat(&req, &cancel, |_, acc| {
+                if last.elapsed() >= REPAINT_EVERY {
+                    last = Instant::now();
+                    let _ = tx.unbounded_send(ChatUpdate::Delta { visible: acc.visible.clone(), reasoning: acc.reasoning.clone() });
+                }
+            });
+            let done = match result {
+                Ok((acc, outcome)) => {
+                    let _ = tx.unbounded_send(ChatUpdate::Delta { visible: acc.visible.clone(), reasoning: acc.reasoning.clone() });
+                    let rate = acc.timings.as_ref().and_then(|t| t.generation_tokens_per_second()).map(|r| format!("{r:.1} tok/s generation"));
+                    ChatUpdate::Done { error: None, cut: outcome == Outcome::Cancelled, rate }
+                }
+                Err(e) => ChatUpdate::Done {
+                    cut: matches!(&e, ChatError::Stream(s) if s.cut),
+                    error: Some(e.to_string()),
+                    rate: None,
+                },
+            };
+            let _ = tx.unbounded_send(done);
+        });
+        Task::run(rx, move |u| Message::Chat(answer, u))
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -279,9 +369,55 @@ impl App {
             Some(n) => format!("{} — {n}", self.status),
             None => self.status.clone(),
         };
-        container(column![text(machine).size(13), body, controls, text(status).size(13)].spacing(12))
-            .padding(16)
-            .into()
+        let ready = matches!(self.session.state, State::Ready { .. });
+        let mut content = column![text(machine).size(13)].spacing(12);
+        if ready || !self.chat.turns.is_empty() {
+            content = content.push(self.chat_view(ready));
+        } else {
+            content = content.push(body);
+        }
+        container(content.push(controls).push(text(status).size(13))).padding(16).into()
+    }
+
+    fn chat_view(&self, ready: bool) -> Element<'_, Message> {
+        let mut log = column![].spacing(10);
+        for t in &self.chat.turns {
+            let who = match t.role {
+                Role::User => "You",
+                Role::Assistant => "Model",
+                Role::System => "System",
+            };
+            let mut turn = column![text(who).size(12)].spacing(4);
+            if !t.reasoning.is_empty() {
+                turn = turn.push(text(format!("Thinking: {}", t.reasoning)).size(12));
+            }
+            let body = if t.content.is_empty() && t.incomplete && t.error.is_none() { "…".to_string() } else { t.content.clone() };
+            turn = turn.push(text(body));
+            if let Some(e) = &t.error {
+                turn = turn.push(text(e.clone()).size(12));
+            } else if t.incomplete && !self.chat.streaming() {
+                turn = turn.push(text("Stopped before the end.").size(12));
+            }
+            log = log.push(turn);
+        }
+        let streaming = self.chat.streaming();
+        let input = text_input("Message", &self.draft)
+            .on_input_maybe((ready && !streaming).then_some(Message::Draft))
+            .on_submit_maybe((ready && !streaming).then_some(Message::Send));
+        let send = if streaming {
+            button("Stop").on_press(Message::StopAnswer)
+        } else {
+            button("Send").on_press_maybe((ready && !self.draft.trim().is_empty()).then_some(Message::Send))
+        };
+        let rate = self.last_rate.clone().unwrap_or_default();
+        column![
+            scrollable(log).height(Length::Fill).anchor_bottom(),
+            row![input, send].spacing(8),
+            text(rate).size(12),
+        ]
+        .spacing(8)
+        .height(Length::Fill)
+        .into()
     }
 }
 
@@ -290,6 +426,12 @@ impl Drop for App {
         // the engine handle stops its process group when dropped
         self.engine.lock().unwrap().take();
     }
+}
+
+/// A random enough id for this window's conversation (the engine keys its stream by it).
+fn conversation_id() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{:08X}-{:04X}-{:08X}", t.as_secs() as u32, std::process::id() as u16, t.subsec_nanos())
 }
 
 fn main() -> iced::Result {
