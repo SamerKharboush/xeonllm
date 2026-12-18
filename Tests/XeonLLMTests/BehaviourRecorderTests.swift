@@ -35,8 +35,12 @@ final class BehaviourRecorderTests: XCTestCase {
     private func normalise(_ value: Any) -> Any {
         switch value {
         case let s as String:
-            return s.replacingOccurrences(of: fixtures.path, with: "$FIXTURES")
+            // the resolved path first: it contains the unresolved one (/private/var/... against /var/...)
+            // Foundation's resolvingSymlinksInPath drops /private again, so ask realpath(3)
+            let real = realpath(fixtures.path, nil).map { p in defer { free(p) }; return String(cString: p) } ?? fixtures.path
+            return s.replacingOccurrences(of: real, with: "$FIXTURES")
                 .replacingOccurrences(of: fixtures.resolvingSymlinksInPath().path, with: "$FIXTURES")
+                .replacingOccurrences(of: fixtures.path, with: "$FIXTURES")
         case let a as [Any]:
             return a.map(normalise)
         case let d as [String: Any]:
@@ -658,6 +662,188 @@ final class BehaviourRecorderTests: XCTestCase {
             cases.append(("ServerSettings.contextLabel", t, ServerSettings.contextLabel(t)))
         }
         try write("engine-launch", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
+    }
+
+    // MARK: - family 2b: launch placement across machines, splits and companion files
+
+    /// Applies a recorded settings delta. The same keys drive the Rust replay.
+    static func applyLaunchDelta(_ set: [String: Any], to s: inout ServerSettings) {
+        for (k, v) in set {
+            switch k {
+            case "multiGPU": s.multiGPU = v as! Bool
+            case "multiGPUCount": s.multiGPUCount = v as! Int
+            case "gpuList": s.gpuList = v as! [Int]
+            case "gpuIndex": s.gpuIndex = v as! Int
+            case "splitMode": s.splitMode = v as! String
+            case "splitGroupSize": s.splitGroupSize = v as! Int
+            case "ncmoe": s.ncmoe = v as! Int
+            case "ngl": s.ngl = v as! Int
+            case "ctx": s.ctx = v as! Int
+            case "cacheTypeK": s.cacheTypeK = v as! String
+            case "cacheTypeV": s.cacheTypeV = v as! String
+            case "placement": s.placement = ModelPlacement(rawValue: v as! String)!
+            case "dynamicMoeEnabled": s.dynamicMoeEnabled = v as! Bool
+            case "executionMode": s.executionMode = v as! String
+            case "autoKVMode": s.autoKVMode = v as! String
+            case "forcePrivateBuffers": s.forcePrivateBuffers = v as! Bool
+            case "faAmd": s.faAmd = v as! Bool
+            case "flashAttn": s.flashAttn = v as! String
+            case "parallelSlots": s.parallelSlots = v as! Int
+            case "separateKV": s.separateKV = v as! Bool
+            case "defaultReasoning": s.defaultReasoning = v as! String
+            case "defaultMaxTokens": s.defaultMaxTokens = v as! Int
+            case "reasoningInline": s.reasoningInline = v as! Bool
+            case "embeddings": s.embeddings = v as! Bool
+            case "uiMcpProxy": s.uiMcpProxy = v as! Bool
+            case "localNetworkDiscovery": s.localNetworkDiscovery = v as! Bool
+            case "agentToolsEnabled": s.agentToolsEnabled = v as! Bool
+            case "jinja": s.jinja = v as! Bool
+            case "toolsRuntime": s.toolsRuntime = v as! String
+            case "loadVision": s.loadVision = v as! Bool
+            case "imageMaxTokens": s.imageMaxTokens = v as! Int
+            case "cacheReuse": s.cacheReuse = v as! Bool
+            case "cacheRAM": s.cacheRAM = v as! Int
+            case "prefetchExperts": s.prefetchExperts = v as! Bool
+            case "mgpuEvents": s.mgpuEvents = v as! Bool
+            case "mgpuPeer": s.mgpuPeer = v as! Bool
+            case "ubatch": s.ubatch = v as! Int
+            case "plannedMode": s.plannedMode = v as? String
+            case "vramReserveMB": s.vramReserveMB = v as! Int
+            case "extraArgs": s.extraArgs = v as! String
+            case "contextDraft", "peerBridge": break
+            default: fatalError("unknown launch key \(k)")
+            }
+        }
+    }
+
+    func testRecordEnginePlacement() throws {
+        typealias G = GGUFBytes
+        var files: [(String, Data)] = []
+        func put(_ rel: String, _ data: Data) throws -> String {
+            let url = fixtures.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+            files.append((rel, data))
+            return url.path
+        }
+        let dense = try put("p/Dense-8B-Q4_K_M.gguf", G.file([("llama.block_count", .u32(36)), ("llama.attention.head_count", .u32(32))]))
+        let q14 = try put("p/Qwen3-14B-Q4_K_M.gguf", G.file([
+            ("general.architecture", .s("qwen3")), ("qwen3.block_count", .u32(40)), ("qwen3.attention.head_count", .u32(40)),
+            ("qwen3.attention.head_count_kv", .u32(8)), ("qwen3.attention.key_length", .u32(128)),
+            ("qwen3.attention.value_length", .u32(128))]))
+        let q35 = try put("p/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf", G.file([
+            ("general.architecture", .s("qwen35moe")), ("qwen35moe.block_count", .u32(40)),
+            ("qwen35moe.expert_count", .u32(256)), ("qwen35moe.expert_used_count", .u32(8)),
+            ("qwen35moe.attention.head_count", .u32(16)), ("qwen35moe.attention.head_count_kv", .u32(2)),
+            ("qwen35moe.attention.key_length", .u32(256)), ("qwen35moe.attention.value_length", .u32(256)),
+            ("qwen35moe.full_attention_interval", .u32(4))],
+            tensors: [("blk.0.attn_q.weight", [256, 256], 0, 0), ("blk.0.ffn_up_exps.weight", [256, 256, 16], 0, 1 << 20)]))
+        let lfm = try put("p/LFM3-1.7B-F16.gguf", G.file([("general.architecture", .s("lfm3")), ("lfm3.block_count", .u32(16)),
+                                                          ("general.file_type", .u32(1))]))
+        let vision = try put("v/Visionmodel-7B-Q4_K_M.gguf", G.file([("general.architecture", .s("llama")),
+                                                                    ("llama.embedding_length", .u32(2048)), ("llama.block_count", .u32(28))]))
+        _ = try put("v/mmproj-Visionmodel-7B-Q4_K_M.gguf", G.file([("clip.vision.projection_dim", .u32(2048))],
+                                                                  tensors: [("v.blk.0.attn_q.weight", [64, 64], 30, 0)]))
+        _ = try put("v/mmproj-Other-F16.gguf", G.file([("clip.vision.projection_dim", .u32(4096))]))
+        let vision2 = try put("v2/Gemma-3-4B-It-Q4_K_M.gguf", G.file([("general.architecture", .s("gemma3")),
+                                                                     ("gemma3.embedding_length", .u32(2560))]))
+        _ = try put("v2/mmproj-gemma-3-4b-F16.gguf", G.file([("clip.vision.projection_dim", .u32(2560))]))
+        let mtp = try put("m/Qwen9-4B-Q4_K_M.gguf", G.file([("general.architecture", .s("qwen3")),
+                                                           ("qwen3.embedding_length", .u32(2560)), ("qwen3.block_count", .u32(36))],
+                                                          padTo: 8192))
+        _ = try put("m/mtp-Qwen9-4B-Q8_0.gguf", G.file([("general.architecture", .s("qwen3")), ("qwen3.embedding_length", .u32(2560)),
+                                                       ("qwen3.nextn_predict_layers", .u32(1))]))
+        let dflash = try put("d/Dense-4B-Q4_K_M.gguf", G.file([("llama.block_count", .u32(36))], padTo: 65536))
+        _ = try put("d/Dense-4B-Q4_K_M.dflash.gguf", G.file([
+            ("llama.block_count", .u32(4)), ("llama.attention.head_count_kv", .u32(8)),
+            ("llama.attention.key_length", .u32(128)), ("llama.attention.value_length", .u32(128))]))
+
+        var cases: [(String, Any, Any)] = []
+        cases.append(("recorder.fixtures", NSNull(), files.map { ["path": $0.0, "base64": $0.1.base64EncodedString()] }))
+
+        let machines = Dictionary(uniqueKeysWithValues: Self.recorderMachines)
+        let deltas: [[String: Any]] = [
+            [:], ["multiGPU": true], ["multiGPU": true, "multiGPUCount": 2], ["gpuList": [0, 1]],
+            ["multiGPU": true, "splitMode": "tensor"], ["multiGPU": true, "splitMode": "tensor", "splitGroupSize": 2],
+            ["multiGPU": true, "ncmoe": 4], ["gpuIndex": 1], ["placement": "host"], ["placement": "expertTier", "gpuIndex": 0],
+            ["dynamicMoeEnabled": true], ["dynamicMoeEnabled": true, "executionMode": "full", "autoKVMode": "q8_0", "ngl": -1],
+            ["ngl": -1], ["ngl": -1, "vramReserveMB": 2048], ["forcePrivateBuffers": true, "faAmd": false, "flashAttn": "on"],
+            ["faAmd": false, "flashAttn": "off"], ["parallelSlots": 4], ["parallelSlots": 4, "separateKV": true],
+            ["defaultReasoning": "high", "defaultMaxTokens": 4096, "reasoningInline": true, "embeddings": true,
+             "uiMcpProxy": true, "localNetworkDiscovery": true],
+            ["defaultReasoning": "off"], ["agentToolsEnabled": true, "jinja": false, "toolsRuntime": "docker:img"],
+            ["loadVision": false], ["imageMaxTokens": 256], ["cacheReuse": false, "cacheRAM": 0],
+            ["prefetchExperts": false, "ncmoe": 8], ["ncmoe": 8],
+            ["mgpuEvents": false, "mgpuPeer": false, "multiGPU": true, "splitMode": "tensor"],
+            ["contextDraft": true], ["contextDraft": true, "ncmoe": 8], ["ubatch": 1024], ["plannedMode": "full_gpu"],
+            ["ctx": 32768], ["ctx": 65536, "cacheTypeK": "q8_0", "cacheTypeV": "q8_0"],
+            ["peerBridge": true, "multiGPU": true, "splitMode": "tensor"],
+            ["extraArgs": "XEON_DMOE_REPEATABLE=0 GGML_METAL_DEVICE_INDEX=1 --top-k 20"],
+        ]
+        let main: [(String, [String], [Set<Int>])] = [
+            ("2x D700, 64 GB", [dense, q14, q35, lfm], [[], [0]]),
+            ("1x D700, 64 GB", [dense, q14, q35], [[]]),
+            ("Vega II Duo x2", [dense, q14, q35, lfm], [[]]),
+            ("RX 580 + iGPU + eGPU", [dense, q14, q35], [[]]),
+        ]
+        let companion: [(String, [String], [Set<Int>])] = [
+            ("2x D700, 64 GB", [vision, vision2, mtp, dflash], [[]]),
+            ("RX 6700 XT", [vision, mtp, dflash], [[]]),
+        ]
+        defer {
+            ServerController.setGPUsForTesting(nil)
+            CardHealth.setExcludedForTesting(nil)
+            ServerSettings.peerBridgeOverride = nil
+            ServerSettings.contextDraftEnabledOverride = nil
+        }
+        func record(_ machine: String, _ model: String, _ excluded: Set<Int>, _ delta: [String: Any]) {
+            let hw = machines[machine]!
+            ServerController.setGPUsForTesting(hw.gpus)
+            CardHealth.setExcludedForTesting(excluded)
+            ServerSettings.peerBridgeOverride = delta["peerBridge"] as? Bool ?? false
+            let draft = delta["contextDraft"] as? Bool ?? false
+            ServerSettings.contextDraftEnabledOverride = { _ in draft }
+            var s = ServerSettings(serverBinary: "/usr/bin/true", modelPath: model, port: 18099, ngl: 99, ncmoe: 0, ctx: 16384,
+                                   threads: 6, flashAttn: "auto", noMmap: true, jinja: true, vramReserveMB: 0, gpuIndex: -1,
+                                   extraArgs: "", cacheTypeK: "f16", cacheTypeV: "f16", mlock: false)
+            Self.applyLaunchDelta(delta, to: &s)
+            // The plan file and the expert tier's free-VRAM pick touch Application Support and the live cards,
+            // so those launches keep their arguments only.
+            let autoPlan = s.usesAutoPlan
+            let fit = s.cardFit
+            let output: [String: Any] = [
+                "arguments": s.arguments,
+                "environment": autoPlan ? NSNull() : Self.launchDelta(s.environment) as Any,
+                "placement": s.resolvePlacement(on: hw).rawValue,
+                "selected": s.selectedGPUIndices.sorted(),
+                "splitDevices": s.splitDeviceCount,
+                "splitMode": s.effectiveSplitMode,
+                "autoPlan": autoPlan,
+                "cardFit": fit.map { ["ctx": $0.ctx, "devices": $0.devices, "perCardMB": $0.perCardMB, "kv": $0.kv] as [String: Any] }
+                    as Any? ?? NSNull(),
+                "ubatch": s.effectiveUbatch as Any? ?? NSNull(),
+                "tensorSplit": s.layerBalancedTensorSplit as Any? ?? NSNull(),
+                "mmproj": ServerSettings.mmprojPath(forModel: model) as Any? ?? NSNull(),
+                "mtpDraft": ServerSettings.mtpDraftPath(forModel: model) as Any? ?? NSNull(),
+                "arch": s.selectedGPUArchitecture as Any? ?? NSNull(),
+            ]
+            let input: [String: Any] = ["machine": machine, "hw": Self.machineJSON(hw), "model": model,
+                                        "excluded": excluded.sorted(), "set": delta]
+            cases.append(("ServerSettings.launch", input, output))
+        }
+        for (machine, models, exclusions) in main {
+            for model in models { for excluded in exclusions { for delta in deltas { record(machine, model, excluded, delta) } } }
+        }
+        for (machine, models, exclusions) in companion {
+            for model in models {
+                for excluded in exclusions {
+                    for delta in deltas.prefix(4) + [["loadVision": false], ["gpuIndex": 0], ["ctx": 65536]] {
+                        record(machine, model, excluded, delta)
+                    }
+                }
+            }
+        }
+        try write("engine-placement", cases.map { (fn: $0.0, input: $0.1, output: $0.2) })
     }
 
     // MARK: - family 13: image engine pure rules

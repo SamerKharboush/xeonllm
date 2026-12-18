@@ -412,3 +412,147 @@ fn benchmark_results_match_the_swift_app() {
         })
     });
 }
+
+/// Launches across machines, splits, card health and companion files (`testRecordEnginePlacement`).
+#[test]
+fn engine_placement_matches_the_swift_app() {
+    use xl_core::hardware::ModelPlacement;
+    use xl_core::server::{self, FixedKey, LaunchContext, ModelPrefs, NoTools, ServerSettings};
+    let cases = load("engine-placement");
+    let dir = std::env::temp_dir().join(format!("xl-core-placement-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for f in cases.iter().find(|c| c.func == "recorder.fixtures").unwrap().output.as_array().unwrap() {
+        let p = dir.join(f["path"].as_str().unwrap());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, settings::base64_decode(f["base64"].as_str().unwrap()).unwrap()).unwrap();
+    }
+    let fixtures = dir.to_string_lossy().into_owned();
+    let fix = |s: &str| s.replace("$FIXTURES", &fixtures);
+    let unfix = |s: &str| s.replace(&fixtures, "$FIXTURES");
+    let inherited: BTreeMap<String, String> =
+        [("HOME", "/Users/test"), ("PATH", "/usr/bin:/bin")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    replay("engine-placement", |func, input| {
+        if func == "recorder.fixtures" {
+            return Some(cases.iter().find(|c| c.func == func).unwrap().output.clone());
+        }
+        if func != "ServerSettings.launch" {
+            return None;
+        }
+        let hw: HardwareInfo = serde_json::from_value(input["hw"].clone()).unwrap();
+        let model = fix(input["model"].as_str().unwrap());
+        let set = input["set"].as_object().unwrap();
+        let mut prefs = ModelPrefs::default();
+        if set.get("contextDraft").and_then(Value::as_bool) == Some(true) {
+            prefs.context_draft.insert(model.clone());
+        }
+        let ctx = LaunchContext {
+            hardware: hw,
+            excluded_cards: input["excluded"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect(),
+            vram: vec![],
+            peer_bridge_override: Some(set.get("peerBridge").and_then(Value::as_bool).unwrap_or(false)),
+            apple_silicon: false,
+            app_version: "0.2.12".into(),
+            inherited_env: inherited.clone(),
+            merged_path: "/merged/path".into(),
+            chat_ui_args: vec![],
+            prefs,
+            keychain: Box::new(FixedKey("k".into())),
+            tools: Box::new(NoTools),
+            app_support: dir.join("support"),
+        };
+        let mut s = ServerSettings {
+            server_binary: "/usr/bin/true".into(),
+            model_path: model.clone(),
+            port: 18099,
+            threads: 6,
+            ..Default::default()
+        };
+        for (k, v) in set {
+            let b = || v.as_bool().unwrap();
+            let i = || v.as_i64().unwrap();
+            let st = || v.as_str().unwrap().to_owned();
+            match k.as_str() {
+                "multiGPU" => s.multi_gpu = b(),
+                "multiGPUCount" => s.multi_gpu_count = i(),
+                "gpuList" => s.gpu_list = v.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect(),
+                "gpuIndex" => s.gpu_index = i(),
+                "splitMode" => s.split_mode = st(),
+                "splitGroupSize" => s.split_group_size = i(),
+                "ncmoe" => s.ncmoe = i(),
+                "ngl" => s.ngl = i(),
+                "ctx" => s.ctx = i(),
+                "cacheTypeK" => s.cache_type_k = st(),
+                "cacheTypeV" => s.cache_type_v = st(),
+                "placement" => {
+                    s.placement = match v.as_str().unwrap() {
+                        "host" => ModelPlacement::Host,
+                        "expertTier" => ModelPlacement::ExpertTier,
+                        _ => ModelPlacement::Card,
+                    }
+                }
+                "dynamicMoeEnabled" => s.dynamic_moe_enabled = b(),
+                "executionMode" => s.execution_mode = st(),
+                "autoKVMode" => s.auto_kv_mode = st(),
+                "forcePrivateBuffers" => s.force_private_buffers = b(),
+                "faAmd" => s.fa_amd = b(),
+                "flashAttn" => s.flash_attn = st(),
+                "parallelSlots" => s.parallel_slots = i(),
+                "separateKV" => s.separate_kv = b(),
+                "defaultReasoning" => s.default_reasoning = st(),
+                "defaultMaxTokens" => s.default_max_tokens = i(),
+                "reasoningInline" => s.reasoning_inline = b(),
+                "embeddings" => s.embeddings = b(),
+                "uiMcpProxy" => s.ui_mcp_proxy = b(),
+                "localNetworkDiscovery" => s.local_network_discovery = b(),
+                "agentToolsEnabled" => s.agent_tools_enabled = b(),
+                "jinja" => s.jinja = b(),
+                "toolsRuntime" => s.tools_runtime = st(),
+                "loadVision" => s.load_vision = b(),
+                "imageMaxTokens" => s.image_max_tokens = i(),
+                "cacheReuse" => s.cache_reuse = b(),
+                "cacheRAM" => s.cache_ram = i(),
+                "prefetchExperts" => s.prefetch_experts = b(),
+                "mgpuEvents" => s.mgpu_events = b(),
+                "mgpuPeer" => s.mgpu_peer = b(),
+                "ubatch" => s.ubatch = i(),
+                "plannedMode" => s.planned_mode = v.as_str().map(str::to_owned),
+                "vramReserveMB" => s.vram_reserve_mb = i(),
+                "extraArgs" => s.extra_args = st(),
+                "contextDraft" | "peerBridge" => {}
+                other => panic!("unknown launch key {other}"),
+            }
+        }
+        let auto_plan = s.uses_auto_plan(&ctx);
+        let environment = if auto_plan {
+            Value::Null
+        } else {
+            let env = s.environment(&ctx);
+            let mut out = serde_json::Map::new();
+            for (k, v) in &env {
+                if inherited.get(k) != Some(v) {
+                    out.insert(k.clone(), if k == "PATH" { json!("$MERGED_USER_SHELL_PATH") } else { json!(unfix(v)) });
+                }
+            }
+            for k in inherited.keys().filter(|k| !env.contains_key(*k)) {
+                out.insert(k.clone(), Value::Null);
+            }
+            Value::Object(out)
+        };
+        let opt = |o: Option<String>| o.map_or(Value::Null, |p| json!(unfix(&p)));
+        Some(json!({
+            "arguments": s.arguments(&ctx).iter().map(|a| unfix(a)).collect::<Vec<_>>(),
+            "environment": environment,
+            "placement": s.resolve_placement(&ctx).raw(),
+            "selected": s.selected_gpu_indices(&ctx).into_iter().collect::<Vec<_>>(),
+            "splitDevices": s.split_device_count(&ctx),
+            "splitMode": s.effective_split_mode(&ctx),
+            "autoPlan": auto_plan,
+            "cardFit": s.card_fit(&ctx).map_or(Value::Null, |f| json!({"ctx": f.ctx, "devices": f.devices, "perCardMB": f.per_card_mb, "kv": f.kv})),
+            "ubatch": s.effective_ubatch(&ctx),
+            "tensorSplit": s.layer_balanced_tensor_split(&ctx),
+            "mmproj": opt(server::mmproj_path(&model, &ctx.prefs)),
+            "mtpDraft": opt(server::mtp_draft_path(&model)),
+            "arch": s.selected_gpu_architecture(&ctx),
+        }))
+    });
+}
